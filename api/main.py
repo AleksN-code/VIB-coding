@@ -34,8 +34,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import auth
 from api.car_images import find_car_image
-from app import db, services
-from app.errors import AppError, ConflictError, NotFoundError, RateUnavailableError, ValidationError
+from app import ai, db, services
+from app.errors import (
+    AiBadResponseError,
+    AiBusyError,
+    AiQuotaError,
+    AiUnavailableError,
+    AppError,
+    ConflictError,
+    NotFoundError,
+    RateUnavailableError,
+    ValidationError,
+)
 from app.models import EXPENSE, INCOME, Car, Category, Transaction, User
 
 load_dotenv()
@@ -81,6 +91,10 @@ ERROR_STATUS = {
     NotFoundError: 404,  # немає такого авто / операції / категорії
     ConflictError: 409,  # суперечить записаному: другий продаж авто
     RateUnavailableError: 503,  # сайт НБУ не відповів
+    AiUnavailableError: 503,  # Gemini не налаштовано, перевантажений чи не відповів
+    AiQuotaError: 429,  # вичерпано безкоштовний ліміт Gemini
+    AiBadResponseError: 502,  # відповідь моделі не пройшла перевірку
+    AiBusyError: 409,  # аналіз цих даних уже виконується
 }
 
 # Якщо дані не пройшли навіть перевірку формату (не число, не та дата, поле відсутнє)
@@ -720,3 +734,48 @@ async def delete_car(car_id: Annotated[int, Path(description="Номер авт�
         await session.commit()
     logger.info("Видалено авто id=%s разом з %s операціями", car_id, removed)
     return Response(status_code=204)
+
+
+# ---------- AI-аналіз (Gemini) ----------
+
+
+class AnalyzeIn(BaseModel):
+    car_id: int | None = Field(default=None, description="Авто; порожнє — аналіз усіх авто разом")
+
+
+AI_ERROR_RESPONSES = {
+    404: {"description": "Авто не знайдено"},
+    409: {"description": "Аналіз цих даних уже виконується"},
+    422: {"description": "Операцій ще немає"},
+    429: {"description": "Вичерпано ліміт безкоштовних запитів до Gemini"},
+    502: {"description": "Відповідь моделі не пройшла перевірку"},
+    503: {"description": "Gemini не налаштовано, перевантажений чи не відповів"},
+}
+
+
+@app.post(
+    "/api/ai/analyze-transactions",
+    response_model=ai.AnalysisView,
+    summary="Запустити AI-аналіз операцій",
+    description=(
+        "Backend читає операції з Neon, рахує цифри в SQL, викликає Gemini (відповідь — строго JSON "
+        "за схемою), перевіряє відповідь і зберігає її. car_id — одне авто; без car_id — усі авто. "
+        "Запускається лише вручну; поки аналіз виконується, повторний запуск заблоковано."
+    ),
+    responses=AI_ERROR_RESPONSES,
+)
+async def analyze_transactions(body: AnalyzeIn) -> ai.AnalysisView:
+    return await ai.analyze(car_id=body.car_id)
+
+
+@app.get(
+    "/api/ai/analysis",
+    response_model=ai.AnalysisView | None,
+    summary="Останній збережений AI-аналіз",
+    description="Без запиту до Gemini. null — аналізу ще не було. stale = true — операції змінилися після аналізу.",
+    responses={404: {"description": "Авто не знайдено"}},
+)
+async def latest_analysis(
+    car_id: Annotated[int | None, Query(description="Авто; порожнє — аналіз усіх авто")] = None,
+) -> ai.AnalysisView | None:
+    return await ai.latest(car_id=car_id)

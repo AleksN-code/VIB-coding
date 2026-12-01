@@ -29,10 +29,12 @@ services:
     volumes:
       - ./app:/bot/app
     command: ["watchfiles", "--filter", "python", "python -m app.main", "app"]
-    # Боту — токен Telegram і база; пароля адмінки він не отримує
+    # Боту — токен Telegram, база й ключ Gemini (AI-аналіз); пароля адмінки він не отримує
     environment:
       BOT_TOKEN: ${BOT_TOKEN}
       DATABASE_URL: ${DATABASE_URL}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
       # На Windows/WSL 2 події зміни файлів не доходять у контейнер — перевіряємо зміни опитуванням.
       WATCHFILES_FORCE_POLLING: "true"
 
@@ -44,10 +46,13 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-    # API — база й пароль адмінки (без BOT_TOKEN); Docker Compose бере значення з .env
+    # API — база, пароль адмінки й ключ Gemini (без BOT_TOKEN); Docker Compose бере значення з .env
     environment:
       DATABASE_URL: ${DATABASE_URL}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      # Модель можна змінити в .env (GEMINI_MODEL=...), не змінюючи код
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
       WATCHFILES_FORCE_POLLING: "true"
     # Режим розробки: зміни в app/ та api/ підхоплюються без перезбирання образу
     volumes:

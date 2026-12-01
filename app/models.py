@@ -22,6 +22,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # Тип категорії
@@ -30,6 +31,12 @@ INCOME = "income"
 
 # Категорія доходу від продажу авто (створюється міграцією 0002)
 SALE_CATEGORY = "Продаж авто"
+# Категорія ціни купівлі авто (міграція 0001) — AI-аналіз перевіряє, чи її не забули записати
+PURCHASE_CATEGORY = "Купівля авто"
+
+# AI-аналіз: одного авто або всіх авто разом
+SCOPE_CAR = "car"
+SCOPE_PORTFOLIO = "portfolio"
 
 # Валюти, в яких можна ввести суму
 CURRENCIES = ("UAH", "USD")
@@ -115,6 +122,43 @@ class Transaction(Base):
     amount_uah: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     amount_usd: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     description: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class AiAnalysis(Base):
+    """Збережений AI-аналіз (Gemini): одного авто або всіх авто разом.
+
+    Показуємо останній; якщо операції змінилися після аналізу (інший data_version) —
+    підказуємо запустити заново.
+    """
+
+    __tablename__ = "ai_analyses"
+    __table_args__ = (
+        CheckConstraint("scope in ('car', 'portfolio')", name="ck_ai_analyses_scope"),
+        # Аналіз авто — завжди з авто; аналіз усіх авто — без конкретного авто
+        CheckConstraint(
+            "(scope = 'car' and car_id is not null) or (scope = 'portfolio' and car_id is null)",
+            name="ck_ai_analyses_scope_car",
+        ),
+        Index("ix_ai_analyses_car", "car_id", text("created_at DESC")),
+        Index("ix_ai_analyses_portfolio", "scope", "user_id", text("created_at DESC")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    scope: Mapped[str] = mapped_column(String(10))
+    # Аналіз авто: авто. Видалили авто — видаляються і його аналізи (ON DELETE CASCADE)
+    car_id: Mapped[int | None] = mapped_column(ForeignKey("cars.id", ondelete="CASCADE"))
+    # Аналіз усіх авто: чиї авто (бот — свої); порожнє — усі авто всіх користувачів (адмінка)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    # Якою моделлю зроблено (основна або запасна)
+    model: Mapped[str] = mapped_column(String(64))
+    # Цифри, пораховані backend-ом у SQL, і перевірена відповідь моделі
+    facts: Mapped[dict] = mapped_column(JSONB)
+    result: Mapped[dict] = mapped_column(JSONB)
+    # «Відбиток» вхідних даних: змінилися операції — інший відбиток
+    data_version: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
