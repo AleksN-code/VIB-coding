@@ -80,6 +80,15 @@ export const createTransaction = (data) => request("POST", "/api/transactions", 
 export const updateTransaction = (id, data) => request("PUT", `/api/transactions/${encodeURIComponent(id)}`, data);
 export const deleteTransaction = (id) => request("DELETE", `/api/transactions/${encodeURIComponent(id)}`);
 
+// ---- AI-аналіз (Gemini викликає лише backend; ключа frontend не знає) ----
+// carId = null — аналіз усіх авто разом
+const carQuery = (carId) => (carId == null ? "" : `?car_id=${encodeURIComponent(carId)}`);
+// Останній збережений аналіз — без запиту до Gemini; null — аналізу ще не було
+export const fetchAnalysis = (carId) => request("GET", `/api/ai/analysis${carQuery(carId)}`);
+// Новий аналіз — лише за натисканням кнопки
+export const runAnalysis = (carId) =>
+  request("POST", "/api/ai/analyze-transactions", carId == null ? {} : { car_id: carId });
+
 // data: { owner_id, brand, model, year, vin }
 export const createCar = (data) => request("POST", "/api/cars", data);
 export const updateCar = (id, data) => request("PUT", `/api/cars/${encodeURIComponent(id)}`, data);

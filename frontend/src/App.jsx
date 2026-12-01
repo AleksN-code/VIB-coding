@@ -9,6 +9,7 @@ import {
   login,
   logout,
 } from "./api.js";
+import AiAnalysis from "./AiAnalysis.jsx";
 import CarForm from "./CarForm.jsx";
 import DeleteCarDialog from "./DeleteCarDialog.jsx";
 import DeleteTransactionDialog from "./DeleteTransactionDialog.jsx";
@@ -208,6 +209,8 @@ export default function App() {
             </div>
           ) : (
             <>
+              {/* AI-аналіз усіх авто — згорнутий до висновку, щоб не відсувати вкладки */}
+              <AiAnalysis title="AI-аналіз усіх авто" reloadKey={reloadKey} collapsible />
               <CarTabs cars={cars} selectedId={selectedCar?.id} onAdd={() => setCarDialog({ car: null })} />
               {selectedCar && (
                 <CarView
@@ -543,6 +546,8 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
           hint="дохід − витрати"
         />
       </div>
+
+      <AiAnalysis carId={car.id} title={`AI-аналіз · ${car.title}`} reloadKey={reloadKey} />
 
       <div className="panel">
         <div className="panel-head">
