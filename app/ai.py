@@ -13,10 +13,12 @@
 У відповіді, логи й frontend він не потрапляє.
 """
 
+import asyncio
 import hashlib
 import json
 import logging
 import os
+import time
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
@@ -54,13 +56,19 @@ from app.rules import kyiv_today
 
 logger = logging.getLogger(__name__)
 
-# Основна модель розумніша; якщо вона перевантажена чи вичерпано ліміт — пробуємо запасну.
-# Обидві можна змінити в .env, не змінюючи код.
+# Основна модель розумніша; якщо вона перевантажена чи вичерпано ліміт — пробуємо запасні по черзі.
+# Усі можна змінити в .env (GEMINI_MODEL, GEMINI_FALLBACK_MODELS), не змінюючи код.
 DEFAULT_MODEL = "gemini-3.8-flash"
-DEFAULT_FALLBACK_MODEL = "gemini-3.1-flash-lite"
-# Скільки чекати відповіді. Gemini отримує цей ліміт і, якщо не встигає, відповідає 504.
-# Основній моделі — недовго, щоб швидше перейти на запасну; разом — не більше ~1 хвилини
-TIMEOUT_MS = {"primary": 25_000, "fallback": 40_000}
+DEFAULT_FALLBACK_MODELS = "gemini-3.1-flash-lite,gemini-3.5-flash-lite"
+# Перевантаження Gemini (503) зазвичай коротке: якщо не відповіла жодна модель —
+# через паузу проходимо ланцюг ще раз. Разом — не довше TOTAL_TIMEOUT_S.
+ROUNDS = 2
+RETRY_PAUSE_S = 3
+TOTAL_TIMEOUT_S = 60
+# Скільки чекати одну відповідь. Gemini отримує цей ліміт і, якщо не встигає, відповідає 504.
+# Основній моделі — недовго, щоб швидше перейти на запасні
+PRIMARY_TIMEOUT_S = 25
+FALLBACK_TIMEOUT_S = 20
 # Скільки останніх операцій одного авто передаємо моделі (цифри facts — завжди за всіма)
 MAX_OPERATIONS = 300
 MAX_ITEMS = 5  # не більше 5 категорій, ризиків і порад
@@ -341,9 +349,11 @@ def _prompt(scope: str, facts: dict, operations: list[dict]) -> str:
 
 
 def models_to_try() -> list[str]:
+    """Основна модель і запасні по черзі, без повторів."""
     primary = os.getenv("GEMINI_MODEL") or DEFAULT_MODEL
-    fallback = os.getenv("GEMINI_FALLBACK_MODEL") or DEFAULT_FALLBACK_MODEL
-    return [primary] if fallback == primary else [primary, fallback]
+    fallbacks = os.getenv("GEMINI_FALLBACK_MODELS") or DEFAULT_FALLBACK_MODELS
+    chain = [primary] + [m.strip() for m in fallbacks.split(",") if m.strip()]
+    return list(dict.fromkeys(chain))
 
 
 def _validate(text: str | None, facts: dict) -> AiResult:
@@ -374,7 +384,10 @@ def _validate(text: str | None, facts: dict) -> AiResult:
 
 
 async def _ask_gemini(prompt: str, facts: dict) -> tuple[AiResult, str]:
-    """Запит до Gemini: основна модель, а якщо вона недоступна — запасна. Повертає (результат, модель)."""
+    """Запит до Gemini: основна модель, а якщо вона недоступна — запасні; за потреби ще один круг.
+
+    Повертає (результат, модель, яка відповіла).
+    """
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise AiUnavailableError("AI-аналіз не налаштовано: додайте GEMINI_API_KEY у файл .env і перезапустіть.")
@@ -385,34 +398,58 @@ async def _ask_gemini(prompt: str, facts: dict) -> tuple[AiResult, str]:
         temperature=0.2,  # менше «фантазії» — аналіз має спиратися на дані
     )
 
+    chain = models_to_try()
+    deadline = time.monotonic() + TOTAL_TIMEOUT_S
     last: Exception | None = None
-    for attempt, model in enumerate(models_to_try()):
-        timeout_ms = TIMEOUT_MS["primary" if attempt == 0 else "fallback"]
-        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
-        try:
-            response = await client.aio.models.generate_content(model=model, contents=prompt, config=config)
-            return _validate(response.text, facts), model
-        except genai_errors.APIError as error:
-            logger.warning("Gemini %s відповів помилкою %s %s", model, error.code, error.status)
-            if error.code in (401, 403) or (error.code == 400 and "API key" in (error.message or "")):
-                raise AiUnavailableError(
-                    "Gemini не прийняв ключ. Перевірте GEMINI_API_KEY у файлі .env."
-                ) from error
-            last = error  # 429, 404, 5xx — пробуємо запасну модель
-        except (httpx.TimeoutException, TimeoutError) as error:
-            logger.warning("Gemini %s не відповів за %s с", model, timeout_ms // 1000)
-            last = error
-        except AiBadResponseError as error:
-            last = error  # неправильна відповідь — даємо шанс запасній моделі
+    codes: list[int] = []  # коди помилок Gemini — щоб пояснити, що саме не так
+    for round_no in range(ROUNDS):
+        if round_no:
+            # Усі моделі «не знайдено» (404) — повтор не допоможе, справа в назвах моделей
+            if codes and all(code == 404 for code in codes):
+                break
+            if deadline - time.monotonic() < RETRY_PAUSE_S + 5:
+                break
+            logger.info("Усі моделі Gemini зайняті — повторна спроба за %s с", RETRY_PAUSE_S)
+            await asyncio.sleep(RETRY_PAUSE_S)
+        for position, model in enumerate(chain):
+            remaining = deadline - time.monotonic()
+            if remaining < 5:
+                break
+            timeout_s = min(PRIMARY_TIMEOUT_S if position == 0 else FALLBACK_TIMEOUT_S, remaining)
+            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=int(timeout_s * 1000)))
+            try:
+                response = await client.aio.models.generate_content(model=model, contents=prompt, config=config)
+                return _validate(response.text, facts), model
+            except genai_errors.APIError as error:
+                logger.warning("Gemini %s відповів помилкою %s %s", model, error.code, error.status)
+                if error.code in (401, 403) or (error.code == 400 and "API key" in (error.message or "")):
+                    raise AiUnavailableError(
+                        "Gemini не прийняв ключ. Перевірте GEMINI_API_KEY у файлі .env."
+                    ) from error
+                codes.append(error.code)
+                last = error  # 429, 404, 5xx — пробуємо наступну модель
+            except (httpx.TimeoutException, TimeoutError) as error:
+                logger.warning("Gemini %s не відповів за %s с", model, round(timeout_s))
+                last = error
+            except AiBadResponseError as error:
+                last = error  # неправильна відповідь — даємо шанс наступній моделі
 
     if isinstance(last, AiBadResponseError):
         raise last
+    if codes and all(code == 404 for code in codes):
+        raise AiUnavailableError(
+            f"Моделі Gemini не знайдено ({', '.join(chain)}). Перевірте GEMINI_MODEL і "
+            "GEMINI_FALLBACK_MODELS у файлі .env — доступні моделі покаже app.check_llm."
+        )
     if isinstance(last, genai_errors.APIError) and last.code == 429:
         raise AiQuotaError(
             "Вичерпано ліміт безкоштовних запитів до Gemini. Спробуйте за хвилину "
             "(якщо вичерпано денний ліміт — завтра)."
         )
-    raise AiUnavailableError("Моделі Gemini зараз перевантажені або не відповідають. Спробуйте ще раз за хвилину.")
+    raise AiUnavailableError(
+        "Моделі Gemini зараз перевантажені й не відповіли навіть після повторної спроби. "
+        "Спробуйте ще раз за кілька хвилин."
+    )
 
 
 # ---------- Запуск і читання аналізу ----------
