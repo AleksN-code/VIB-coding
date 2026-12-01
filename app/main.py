@@ -17,7 +17,7 @@ from aiogram.types import BotCommand, CallbackQuery, Message, User as TgUser
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from dotenv import load_dotenv
 
-from app import crud, db, rules, services
+from app import ai, crud, db, rules, services
 from app.crud import CarSummary
 from app.errors import AppError, ConflictError, RateUnavailableError, ValidationError
 from app.models import EXPENSE, INCOME, SALE_CATEGORY, Car, Category, Transaction
@@ -328,7 +328,9 @@ async def cmd_help(message: Message, state: FSMContext) -> None:
         f"4. {BTN_CARS} — витрати, продаж і прибуток по кожному авто.\n"
         f"5. Змінити чи видалити операцію: {BTN_CARS} → авто → «📄 Операції» → операція → "
         "«✏️ Змінити» або «🗑 Видалити».\n"
-        f"6. Змінити чи видалити авто: {BTN_CARS} → авто → «✏️ Змінити авто» або «🗑 Видалити авто».\n\n"
+        f"6. Змінити чи видалити авто: {BTN_CARS} → авто → «✏️ Змінити авто» або «🗑 Видалити авто».\n"
+        f"7. AI-аналіз (Gemini): {BTN_CARS} → авто → «🤖 AI-аналіз» або «🤖 AI-аналіз усіх авто» — "
+        "висновок, основні витрати, ризики й поради.\n\n"
         "Суму можна вводити в гривнях або доларах — друга валюта рахується "
         "за офіційним курсом НБУ на дату операції.\n\n"
         "Скасувати будь-яку дію — /cancel",
@@ -682,7 +684,9 @@ class CarCb(CallbackData, prefix="car"):
     """Кнопки авто.
 
     action: list — усі авто, show — картка авто, ops — операції (offset — сторінка),
-    edit / field / cancel — зміна авто (value — поле), del / delok — видалення.
+    edit / field / cancel — зміна авто (value — поле), del / delok — видалення,
+    ai / airun — AI-аналіз авто (показати збережений / запустити новий),
+    aiall / aiallrun — AI-аналіз усіх авто користувача.
     """
 
     action: str
@@ -766,6 +770,7 @@ async def cars_overview(tg_user: TgUser):
     for car, summary in zip(cars, summaries):
         label = f"🚗 {car_title(car)}" + (" · ✅ продано" if summary.sold else "")
         keyboard.button(text=label, callback_data=CarCb(action="show", car_id=car.id))
+    keyboard.button(text="🤖 AI-аналіз усіх авто", callback_data=CarCb(action="aiall"))
     keyboard.adjust(1)
     cards = [car_card(car, summary) for car, summary in zip(cars, summaries)]
     text = (
@@ -788,10 +793,11 @@ async def car_view(tg_user: TgUser, car_id: int):
 
     keyboard = InlineKeyboardBuilder()
     keyboard.button(text=f"📄 Операції ({count})", callback_data=CarCb(action="ops", car_id=car.id))
+    keyboard.button(text="🤖 AI-аналіз", callback_data=CarCb(action="ai", car_id=car.id))
     keyboard.button(text="✏️ Змінити авто", callback_data=CarCb(action="edit", car_id=car.id))
     keyboard.button(text="🗑 Видалити авто", callback_data=CarCb(action="del", car_id=car.id))
     keyboard.button(text="⬅️ Усі авто", callback_data=CarCb(action="list"))
-    keyboard.adjust(1, 2, 1)
+    keyboard.adjust(2, 2, 1)
     return car_card(car, summary), keyboard.as_markup()
 
 
@@ -1217,6 +1223,142 @@ async def car_delete_confirmed(callback: CallbackQuery, callback_data: CarCb) ->
     keyboard.button(text="⬅️ Усі авто", callback_data=CarCb(action="list"))
     await safe_edit(callback.message, text, keyboard.as_markup())
     await callback.answer("Видалено")
+
+
+# --- AI-аналіз (Gemini) ---
+#
+# Та сама спільна логіка, що й у web-адмінці (app/ai.py): цифри рахує backend у SQL,
+# Gemini лише пояснює їх, відповідь перевіряється й зберігається. Аналіз авто спільний
+# для бота й сайту; «усі авто» в боті — лише авто цього користувача.
+
+RISK_ICON = {"high": "🔴 Високий", "medium": "🟡 Середній", "low": "🟢 Низький"}
+TELEGRAM_LIMIT = 4000  # Telegram приймає до 4096 символів у повідомленні
+
+
+def ai_money(m: ai.Money) -> str:
+    return f"{format_money(Decimal(str(m.uah)))} грн (${format_money(Decimal(str(m.usd)))})"
+
+
+def ai_text(a: ai.AnalysisView, title: str) -> str:
+    """Аналіз для повідомлення бота: висновок, факти з бази, категорії, ризики, поради."""
+    f = a.facts
+    lines = [f"🤖 AI-аналіз · {title}", "", a.summary, ""]
+    if f.break_even:
+        lines.append(f"🎯 Мінімальна ціна продажу, щоб вийти в нуль: {ai_money(f.break_even)}")
+    if f.profit:
+        label = "Прибуток по проданих авто" if f.cars else ("Збиток" if f.profit.uah < 0 else "Прибуток")
+        lines.append(f"{'📉' if f.profit.uah < 0 else '📈'} {label}: {ai_money(f.profit)}")
+    if not f.has_purchase:
+        which = f": {', '.join(f.cars_without_purchase)}" if f.cars_without_purchase else ""
+        lines.append(f"⚠️ Не записано купівлю авто{which} — витрати й беззбитковість занижені.")
+
+    if a.categories:
+        lines += ["", "📊 Основні категорії витрат"]
+        for c in a.categories:
+            amount = f"{format_money(Decimal(str(c.uah)))} грн, {c.share}%"
+            lines.append(f"{category_label(c.name)} — {amount}\n   {c.comment}")
+    if a.risks:
+        lines += ["", "⚠️ Ризики"]
+        lines += [f"{RISK_ICON[r.level]}: {r.title}\n   {r.details}" for r in a.risks]
+    if a.advice:
+        lines += ["", "💡 Поради"]
+        lines += [f"• {v.title}\n   {v.details}" for v in a.advice]
+
+    created = a.created_at.astimezone(rules.KYIV_TZ)
+    lines += ["", f"🕓 Аналіз від {created:%d.%m.%Y %H:%M} · модель {a.model}"]
+    if a.stale:
+        lines.append("❗ Операції змінилися після цього аналізу — натисніть «🔄 Оновити аналіз».")
+
+    text = "\n".join(lines)
+    return text if len(text) <= TELEGRAM_LIMIT else text[: TELEGRAM_LIMIT - 1] + "…"
+
+
+def ai_markup(car_id: int | None, has_analysis: bool):
+    """Кнопки під аналізом: запустити новий і повернутися назад."""
+    keyboard = InlineKeyboardBuilder()
+    run_text = "🔄 Оновити аналіз" if has_analysis else "▶️ Запустити аналіз"
+    if car_id is None:
+        keyboard.button(text=run_text, callback_data=CarCb(action="aiallrun"))
+        keyboard.button(text="⬅️ Усі авто", callback_data=CarCb(action="list"))
+    else:
+        keyboard.button(text=run_text, callback_data=CarCb(action="airun", car_id=car_id))
+        keyboard.button(text="⬅️ До авто", callback_data=CarCb(action="show", car_id=car_id))
+    keyboard.adjust(1)
+    return keyboard.as_markup()
+
+
+async def ai_title(tg_user: TgUser, car_id: int | None) -> tuple[int, str] | None:
+    """id користувача в базі й назва для заголовка. None — авто немає або воно чуже."""
+    async with db.session_factory() as session:
+        user = await get_db_user(session, tg_user)
+        title = "усі ваші авто"
+        if car_id is not None:
+            car = await crud.get_car(session, car_id, owner_id=user.id)
+            if car is None:
+                return None
+            title = car_title(car)
+        await session.commit()
+    return user.id, title
+
+
+@dp.callback_query(CarCb.filter(F.action.in_({"ai", "aiall"})))
+async def ai_show_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
+    """Показати збережений аналіз — без запиту до Gemini."""
+    await state.clear()
+    car_id = callback_data.car_id if callback_data.action == "ai" else None
+    found = await ai_title(callback.from_user, car_id)
+    if found is None:
+        await callback.answer(NOT_FOUND_CAR, show_alert=True)
+        return
+    user_id, title = found
+    try:
+        analysis = await ai.latest(car_id=car_id, owner_id=user_id)
+    except AppError as error:
+        await callback.answer(error.message, show_alert=True)
+        return
+
+    if analysis is None:
+        what = "цього авто" if car_id else "усіх ваших авто"
+        text = (
+            f"🤖 AI-аналіз · {title}\n\n"
+            f"Аналізу {what} ще не було. Gemini підсумує витрати, знайде ризики й дасть поради.\n\n"
+            "Марка, модель, суми й описи операцій надсилаються в Google Gemini; VIN та імена — ні."
+        )
+    else:
+        text = ai_text(analysis, title)
+    await safe_edit(callback.message, text, ai_markup(car_id, analysis is not None))
+    await callback.answer()
+
+
+@dp.callback_query(CarCb.filter(F.action.in_({"airun", "aiallrun"})))
+async def ai_run_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
+    """Новий аналіз: «Аналізую…» → запит до Gemini (до хвилини) → результат."""
+    await state.clear()
+    car_id = callback_data.car_id if callback_data.action == "airun" else None
+    found = await ai_title(callback.from_user, car_id)
+    if found is None:
+        await callback.answer(NOT_FOUND_CAR, show_alert=True)
+        return
+    user_id, title = found
+
+    # Відповідаємо на натискання одразу: інакше кнопка «крутиться», поки працює Gemini
+    await callback.answer("Аналізую…")
+    await safe_edit(callback.message, f"🤖 AI-аналіз · {title}\n\n⏳ Gemini аналізує операції. Це може тривати до хвилини…")
+    try:
+        analysis = await ai.analyze(car_id=car_id, owner_id=user_id)
+    except AppError as error:
+        logger.warning("AI-аналіз у боті не вдався: %s", type(error).__name__)
+        keyboard = InlineKeyboardBuilder()
+        retry = CarCb(action="aiallrun") if car_id is None else CarCb(action="airun", car_id=car_id)
+        back = CarCb(action="list") if car_id is None else CarCb(action="show", car_id=car_id)
+        keyboard.button(text="🔄 Спробувати ще раз", callback_data=retry)
+        keyboard.button(text="⬅️ Назад", callback_data=back)
+        keyboard.adjust(1)
+        await safe_edit(callback.message, f"🤖 AI-аналіз · {title}\n\n⚠️ {error.message}", keyboard.as_markup())
+        return
+
+    logger.info("AI-аналіз у боті id=%s від user_id=%s", analysis.id, callback.from_user.id)
+    await safe_edit(callback.message, ai_text(analysis, title), ai_markup(car_id, True))
 
 
 # --- Операція: перегляд і меню змін ---
