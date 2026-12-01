@@ -95,7 +95,7 @@
 - Курс і суми в обох валютах **фіксуються в момент запису** й більше не змінюються. Підсумки рахуються з `amount_uah` і `amount_usd`.
 - Гроші — `numeric`, а не `float`: рахуються точно, до копійки. Округлення до цілого — лише у відображенні (бот, адмінка).
 - Правила на рівні бази (`CHECK`): `amount > 0`, `usd_rate > 0`, `currency in ('UAH', 'USD')`.
-- Індекси: `(user_id, created_at)` — операції користувача; `operation_date` — сортування за датою операції.
+- Індекси: `(user_id, created_at)` — операції користувача; `operation_date` — сортування за датою операції; `(car_id, operation_date DESC, id DESC)` — операції одного авто сторінками, нові зверху (адмінка й бот).
 
 ## Зв'язки між таблицями
 
@@ -122,6 +122,7 @@
 |---|---|
 | `0001_initial` | початкова схема: 4 таблиці й 6 категорій витрат |
 | `0002_income_currency_date` | тип категорії й «Продаж авто»; у `transactions` — дата операції, валюта, курс НБУ, суми в грн і $. Наявні операції стали гривневими з датою запису й курсом НБУ на неї |
+| `0003_transactions_car_index` | індекс `ix_transactions_car_date (car_id, operation_date DESC, id DESC)`: фільтр і сторінки операцій авто рахуються в SQL швидко, без перегляду всієї таблиці |
 
 Команди (у Docker):
 
@@ -200,6 +201,7 @@ Table transactions {
   indexes {
     (user_id, created_at) [name: 'ix_transactions_user_created']
     operation_date [name: 'ix_transactions_operation_date']
+    (car_id, operation_date, id) [name: 'ix_transactions_car_date', note: 'operation_date і id — DESC']
   }
 
   Note: 'Фінансові операції: витрати на авто й дохід від продажу'

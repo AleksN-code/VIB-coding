@@ -65,8 +65,14 @@ export const fetchSummary = () => request("GET", "/api/summary");
 export const fetchCars = () => request("GET", "/api/cars");
 export const fetchCategories = () => request("GET", "/api/categories");
 export const fetchUsers = () => request("GET", "/api/users");
-export const fetchTransactions = (carId) =>
-  request("GET", carId == null ? "/api/transactions" : `/api/transactions?car_id=${encodeURIComponent(carId)}`);
+// Одна сторінка операцій: фільтр і сторінки рахує backend у SQL.
+// Відповідь: { items, total, counts: { all, income, expense }, limit, offset }
+export function fetchTransactions({ carId, type, limit = 20, offset = 0 } = {}) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (carId != null) params.set("car_id", String(carId));
+  if (type && type !== "all") params.set("type", type);
+  return request("GET", `/api/transactions?${params}`);
+}
 
 // ---- Зміни: React-форма → API → перевірка → SQLAlchemy → Neon ----
 // data: { car_id, type, category_id, date, amount, currency, description }

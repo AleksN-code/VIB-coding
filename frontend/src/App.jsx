@@ -16,7 +16,10 @@ import { formatDate, formatRate, formatUah, formatUsd, plural } from "./format.j
 import { CATEGORY_ICON, Icon } from "./icons.jsx";
 import TransactionForm from "./TransactionForm.jsx";
 
-// Фільтри таблиці операцій: лише змінюють, що видно; дані в базі не змінюються
+// Скільки операцій на сторінці таблиці
+const PAGE_SIZE = 20;
+
+// Фільтри таблиці операцій: backend повертає лише операції обраного типу; дані в базі не змінюються
 const FILTERS = [
   { value: "all", label: "Усі" },
   { value: "income", label: "Доходи" },
@@ -429,10 +432,13 @@ function CarImage({ car, className }) {
 
 function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDeleteCar }) {
   const [status, setStatus] = useState("loading");
+  // Сторінка з backend: { items, total, counts, limit, offset }.
   // null — ще не завантажено; після першого завантаження таблиця лишається видимою під час оновлень
-  const [transactions, setTransactions] = useState(null);
+  const [page, setPage] = useState(null);
   const [error, setError] = useState(null);
+  // Фільтр і сторінку React лише запам'ятовує й надсилає в запит — рахує їх backend у SQL
   const [filter, setFilter] = useState("all");
+  const [offset, setOffset] = useState(0);
   // Відкрите вікно: форма (нова операція або зміна) чи підтвердження видалення
   const [editing, setEditing] = useState(null); // null | { transaction: null | {...} }
   const [deleting, setDeleting] = useState(null); // null | операція
@@ -442,13 +448,19 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
     setStatus("loading");
     setError(null);
     try {
-      setTransactions(await fetchTransactions(car.id));
+      const data = await fetchTransactions({ carId: car.id, type: filter, limit: PAGE_SIZE, offset });
+      // Сторінка спорожніла (видалили її останню операцію) — переходимо на останню наявну
+      if (data.items.length === 0 && data.total > 0 && offset > 0) {
+        setOffset(Math.floor((data.total - 1) / PAGE_SIZE) * PAGE_SIZE);
+        return;
+      }
+      setPage(data);
       setStatus("ready");
     } catch (err) {
       setError(err.message);
       setStatus("error");
     }
-  }, [car.id]);
+  }, [car.id, filter, offset]);
 
   useEffect(() => {
     load();
@@ -469,12 +481,13 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
     onChanged();
   }
 
-  const counts = {
-    all: transactions?.length ?? 0,
-    income: transactions?.filter((t) => t.type === "income").length ?? 0,
-    expense: transactions?.filter((t) => t.type === "expense").length ?? 0,
-  };
-  const visible = transactions?.filter((t) => filter === "all" || t.type === filter) ?? [];
+  // Лічильники на кнопках — з бази (COUNT по всіх операціях авто), а не з уже завантаженої сторінки
+  const counts = page?.counts ?? { all: 0, income: 0, expense: 0 };
+
+  function changeFilter(value) {
+    setFilter(value);
+    setOffset(0); // новий фільтр — з першої сторінки
+  }
 
   return (
     <section className="car">
@@ -545,7 +558,7 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
                   type="button"
                   className={`filter filter-${f.value} ${filter === f.value ? "is-active" : ""}`}
                   aria-pressed={filter === f.value}
-                  onClick={() => setFilter(f.value)}
+                  onClick={() => changeFilter(f.value)}
                 >
                   {f.label}
                   <span className="filter-count">{counts[f.value]}</span>
@@ -561,14 +574,17 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
 
         <Notice text={notice} />
         {status === "error" && <ErrorBox message={error} onRetry={load} />}
-        {transactions && status !== "error" && (
-          <TransactionsTable
-            transactions={visible}
-            totalCount={transactions.length}
-            filter={filter}
-            onEdit={(t) => setEditing({ transaction: t })}
-            onDelete={setDeleting}
-          />
+        {page && status !== "error" && (
+          <>
+            <TransactionsTable
+              transactions={page.items}
+              totalCount={page.counts.all}
+              filter={filter}
+              onEdit={(t) => setEditing({ transaction: t })}
+              onDelete={setDeleting}
+            />
+            <Pagination page={page} disabled={status === "loading"} onChange={setOffset} />
+          </>
         )}
       </div>
 
@@ -606,6 +622,35 @@ function SummaryCard({ title, icon, tone, money, placeholder, hint }) {
         <div className="card-empty">{placeholder}</div>
       )}
     </div>
+  );
+}
+
+// Сторінки операцій: «1–20 з 45», кнопки «Новіші / Старіші». Лише просять іншу сторінку в backend.
+function Pagination({ page, disabled, onChange }) {
+  const { total, limit, offset, items } = page;
+  if (total <= limit) return null;
+  return (
+    <nav className="pagination" aria-label="Сторінки операцій">
+      <button
+        type="button"
+        className="button button-ghost button-small"
+        disabled={disabled || offset === 0}
+        onClick={() => onChange(Math.max(0, offset - limit))}
+      >
+        ← Новіші
+      </button>
+      <span className="muted pagination-info">
+        {offset + 1}–{offset + items.length} з {total}
+      </span>
+      <button
+        type="button"
+        className="button button-ghost button-small"
+        disabled={disabled || offset + limit >= total}
+        onClick={() => onChange(offset + limit)}
+      >
+        Старіші →
+      </button>
+    </nav>
   );
 }
 

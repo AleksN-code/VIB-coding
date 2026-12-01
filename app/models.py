@@ -20,6 +20,7 @@ from sqlalchemy import (
     String,
     Text,
     func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -94,6 +95,8 @@ class Transaction(Base):
         CheckConstraint("usd_rate > 0", name="ck_transactions_usd_rate_positive"),
         Index("ix_transactions_user_created", "user_id", "created_at"),
         Index("ix_transactions_operation_date", "operation_date"),
+        # Операції авто сторінками, нові зверху (міграція 0003)
+        Index("ix_transactions_car_date", "car_id", text("operation_date DESC"), text("id DESC")),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)

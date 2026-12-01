@@ -99,6 +99,7 @@ FIELD_ERRORS = {
     "year": "Рік випуску має бути числом, наприклад 2018.",
     "vin": "VIN має бути текстом.",
     "limit": "limit — ціле число від 1 до 500.",
+    "offset": "offset — ціле число від 0.",
     "password": "Введіть пароль.",
 }
 
@@ -319,29 +320,81 @@ async def logout() -> Response:
     return response
 
 
+class TypeCounts(BaseModel):
+    """Скільки операцій кожного типу — для лічильників на кнопках фільтра."""
+
+    all: int
+    income: int
+    expense: int
+
+
+class TransactionPage(BaseModel):
+    """Одна сторінка операцій. Фільтр і сторінки рахує база (SQL), а не браузер."""
+
+    items: list[TransactionOut]
+    # Скільки операцій підходить під фільтр — щоб показати «1–20 з 45» і кнопки сторінок
+    total: int
+    # Лічильники всіх типів (без урахування type) — для кнопок «Усі / Доходи / Витрати»
+    counts: TypeCounts
+    limit: int
+    offset: int
+
+
 @app.get(
     "/api/transactions",
-    response_model=list[TransactionOut],
-    summary="Список фінансових операцій",
-    description="Нові зверху (за датою операції). Типи: income — дохід (продаж авто), expense — витрата.",
+    response_model=TransactionPage,
+    summary="Операції сторінками",
+    description=(
+        "Нові зверху (за датою операції). Фільтр за типом і сторінки рахуються в SQL: "
+        "income — дохід (продаж авто), expense — витрата. "
+        "Приклад: ?car_id=4&type=expense&limit=20&offset=20 — друга сторінка витрат авто 4."
+    ),
 )
 async def list_transactions(
-    limit: Annotated[int, Query(ge=1, le=500, description="Скільки операцій повернути")] = 100,
     car_id: Annotated[int | None, Query(description="Лише операції цього авто")] = None,
-) -> list[TransactionOut]:
-    stmt = (
+    type: Annotated[
+        Literal["income", "expense"] | None, Query(description="Лише доходи або лише витрати")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500, description="Скільки операцій на сторінці")] = 20,
+    offset: Annotated[int, Query(ge=0, description="Скільки операцій пропустити (початок сторінки)")] = 0,
+) -> TransactionPage:
+    # Умови, спільні для сторінки й лічильників
+    where = [Transaction.car_id == car_id] if car_id is not None else []
+
+    page_stmt = (
         select(Transaction, Category, Car)
         .join(Category, Category.id == Transaction.category_id)
         .outerjoin(Car, Car.id == Transaction.car_id)
+        .where(*where)
         .order_by(Transaction.operation_date.desc(), Transaction.id.desc())
         .limit(limit)
+        .offset(offset)
     )
-    if car_id is not None:
-        stmt = stmt.where(Transaction.car_id == car_id)
-    async with db.session_factory() as session:
-        rows = (await session.execute(stmt)).all()
+    if type is not None:
+        page_stmt = page_stmt.where(Category.type == type)
 
-    return [transaction_out(t, category, car) for t, category, car in rows]
+    # Лічильники по типах — одним запитом GROUP BY, з бази, а не з уже завантажених рядків
+    counts_stmt = (
+        select(Category.type, func.count(Transaction.id))
+        .join(Category, Category.id == Transaction.category_id)
+        .where(*where)
+        .group_by(Category.type)
+    )
+
+    async with db.session_factory() as session:
+        rows = (await session.execute(page_stmt)).all()
+        by_type = dict((await session.execute(counts_stmt)).all())
+
+    counts = TypeCounts(
+        all=sum(by_type.values()), income=by_type.get(INCOME, 0), expense=by_type.get(EXPENSE, 0)
+    )
+    return TransactionPage(
+        items=[transaction_out(t, category, car) for t, category, car in rows],
+        total=counts.all if type is None else getattr(counts, type),
+        counts=counts,
+        limit=limit,
+        offset=offset,
+    )
 
 
 def transaction_out(t: Transaction, category: Category, car: Car | None) -> TransactionOut:

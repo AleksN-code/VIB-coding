@@ -923,6 +923,21 @@ tbody tr:hover {
   animation: fade-in 0.25s ease-out;
 }
 
+/* сторінки операцій під таблицею */
+.pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.pagination-info {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* колонка з кнопками змінити / видалити */
 .actions-col {
   width: 1%;
