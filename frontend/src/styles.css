@@ -983,6 +983,43 @@ tbody tr:hover {
   min-width: 0;
 }
 
+/* пробіг поруч із назвою й роком — трохи легший шрифт */
+.car-mileage {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* кнопки під фото авто */
+.photo-actions {
+  margin-top: 10px;
+}
+
+.photo-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.photo-buttons label.button {
+  cursor: pointer;
+}
+
+.photo-buttons label.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* фокус клавіатурою на схованому полі вибору файлу — підсвічуємо кнопку-підпис */
+.photo-buttons input:focus-visible + label {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+.photo-actions .field-error {
+  margin-top: 6px;
+  max-width: 300px;
+}
+
 .car-actions {
   display: flex;
   flex-wrap: wrap;

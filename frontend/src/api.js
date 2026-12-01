@@ -16,12 +16,14 @@ export class ApiError extends Error {
 }
 
 async function request(method, path, body) {
+  // Файл (фото) — як FormData: браузер сам поставить потрібний Content-Type
+  const isForm = body instanceof FormData;
   let response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method,
-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: body === undefined || isForm ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : isForm ? body : JSON.stringify(body),
     });
   } catch {
     throw new ApiError("Немає з'єднання з backend API.", 0);
@@ -94,3 +96,11 @@ export const createCar = (data) => request("POST", "/api/cars", data);
 export const updateCar = (id, data) => request("PUT", `/api/cars/${encodeURIComponent(id)}`, data);
 // Разом з усіма операціями авто
 export const deleteCar = (id) => request("DELETE", `/api/cars/${encodeURIComponent(id)}`);
+
+// Фото авто: backend стискає його й прибирає службові дані (геолокацію); одне фото на авто
+export function uploadCarPhoto(carId, file) {
+  const form = new FormData();
+  form.append("photo", file);
+  return request("PUT", `/api/cars/${encodeURIComponent(carId)}/photo`, form);
+}
+export const deleteCarPhoto = (carId) => request("DELETE", `/api/cars/${encodeURIComponent(carId)}/photo`);

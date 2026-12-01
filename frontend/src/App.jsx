@@ -6,6 +6,8 @@ import {
   fetchSummary,
   fetchTransactions,
   fetchUsers,
+  deleteCarPhoto,
+  uploadCarPhoto,
   login,
   logout,
 } from "./api.js";
@@ -13,7 +15,8 @@ import AiAnalysis from "./AiAnalysis.jsx";
 import CarForm from "./CarForm.jsx";
 import DeleteCarDialog from "./DeleteCarDialog.jsx";
 import DeleteTransactionDialog from "./DeleteTransactionDialog.jsx";
-import { formatDate, formatRate, formatUah, formatUsd, plural } from "./format.js";
+import { formatDate, formatKm, formatKmShort, formatRate, formatUah, formatUsd, plural } from "./format.js";
+import Modal from "./Modal.jsx";
 import { CATEGORY_ICON, Icon } from "./icons.jsx";
 import TransactionForm from "./TransactionForm.jsx";
 
@@ -354,9 +357,10 @@ function CarTabs({ cars, selectedId, onAdd }) {
             <span className="tab-title">
               {car.brand} {car.model}
             </span>
-            {/* Рік — окремим рядком під назвою, поруч зі статусом */}
+            {/* Рік і пробіг — окремим рядком під назвою, поруч зі статусом */}
             <span className="tab-meta">
-              {car.year} ·
+              {car.year}
+              {car.mileage != null && ` · ${formatKmShort(car.mileage)}`} ·
               <span className={`tab-status ${car.sold ? "is-sold" : "in-work"}`}>
                 <Icon name={car.sold ? "sold" : "inWork"} />
                 {car.sold ? "Продано" : "В роботі"}
@@ -421,16 +425,117 @@ function CarOutline() {
   );
 }
 
+// Власне фото авто (з бота чи сайту), а якщо його немає — фото моделі з Вікіпедії
 function CarImage({ car, className }) {
+  const src = car.photo_url ?? car.image_url;
+  // Нова адреса (фото замінили) — нова спроба показати
+  return <CarImageInner key={src ?? "none"} src={src} title={car.title} className={className} />;
+}
+
+function CarImageInner({ src, title, className }) {
   const [failed, setFailed] = useState(false);
-  if (!car.image_url || failed) {
+  if (!src || failed) {
     return (
       <span className={`${className} image-placeholder`}>
         <CarOutline />
       </span>
     );
   }
-  return <img className={className} src={car.image_url} alt={car.title} loading="lazy" onError={() => setFailed(true)} />;
+  return <img className={className} src={src} alt={title} loading="lazy" onError={() => setFailed(true)} />;
+}
+
+// Кнопки під фото авто: завантажити / замінити / видалити. Фото стискає й очищає backend
+function CarPhotoActions({ car, onChanged }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const [confirming, setConfirming] = useState(false);
+  const inputId = useId();
+
+  async function upload(event) {
+    const file = event.target.files?.[0];
+    event.target.value = ""; // щоб той самий файл можна було обрати ще раз
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setError("Оберіть фото (JPEG, PNG або WebP).");
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError("Фото завелике: максимум 15 МБ.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await uploadCarPhoto(car.id, file);
+      onChanged();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteCarPhoto(car.id);
+      setConfirming(false);
+      onChanged();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="photo-actions">
+      <div className="photo-buttons">
+        {/* Справжня кнопка вибору файлу схована; натискання на підпис відкриває вибір фото */}
+        <input
+          id={inputId}
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          className="visually-hidden"
+          onChange={upload}
+          disabled={busy}
+        />
+        <label htmlFor={inputId} className={`button button-ghost button-small ${busy ? "is-disabled" : ""}`}>
+          <Icon name="camera" />
+          {busy ? "Завантаження…" : car.photo_url ? "Замінити фото" : "Завантажити фото авто"}
+        </label>
+        {car.photo_url && (
+          <button
+            type="button"
+            className="icon-button icon-button-danger"
+            onClick={() => setConfirming(true)}
+            disabled={busy}
+            aria-label="Видалити фото авто"
+            title="Видалити фото"
+          >
+            <Icon name="trash" />
+          </button>
+        )}
+      </div>
+      {error && <p className="field-error">{error}</p>}
+
+      {confirming && (
+        <Modal title="Видалити фото авто?" onClose={() => !busy && setConfirming(false)} tone="danger">
+          <p className="muted">Знову показуватиметься загальне фото моделі з Вікіпедії — на сайті й у боті.</p>
+          <div className="form-actions">
+            <button type="button" className="button button-ghost" onClick={() => setConfirming(false)} disabled={busy}>
+              Скасувати
+            </button>
+            <button type="button" className="button button-danger" onClick={remove} disabled={busy}>
+              <Icon name="trash" />
+              {busy ? "Видалення…" : "Видалити фото"}
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
 }
 
 function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDeleteCar }) {
@@ -497,17 +602,26 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
       <div className="car-head">
         <figure className="car-photo">
           <CarImage car={car} className="car-image" />
-          {car.image_page_url && (
-            <figcaption>
-              Фото моделі:{" "}
-              <a href={car.image_page_url} target="_blank" rel="noreferrer">
-                Вікіпедія — {car.image_page_title}
-              </a>
-            </figcaption>
+          {car.photo_url ? (
+            <figcaption>Фото авто</figcaption>
+          ) : (
+            car.image_page_url && (
+              <figcaption>
+                Фото моделі:{" "}
+                <a href={car.image_page_url} target="_blank" rel="noreferrer">
+                  Вікіпедія — {car.image_page_title}
+                </a>
+              </figcaption>
+            )
           )}
+          <CarPhotoActions car={car} onChanged={onChanged} />
         </figure>
         <div className="car-info">
-          <h2>{car.title}</h2>
+          {/* Назва, рік і пробіг — поруч */}
+          <h2>
+            {car.title}
+            {car.mileage != null && <span className="car-mileage"> · {formatKm(car.mileage)}</span>}
+          </h2>
           {car.vin && <p className="muted">VIN: {car.vin}</p>}
           <p className="muted">Власник: {car.owner}</p>
           <p className={`car-status ${car.sold ? "is-sold" : "in-work"}`}>

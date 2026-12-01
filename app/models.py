@@ -15,6 +15,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     SmallInteger,
     String,
@@ -64,6 +65,9 @@ class Car(Base):
     """Авто, яке користувач пригнав, ремонтує або продає."""
 
     __tablename__ = "cars"
+    __table_args__ = (
+        CheckConstraint("mileage is null or mileage between 0 and 2000000", name="ck_cars_mileage_range"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
@@ -71,6 +75,8 @@ class Car(Base):
     model: Mapped[str] = mapped_column(String(50))
     year: Mapped[int] = mapped_column(SmallInteger)
     vin: Mapped[str | None] = mapped_column(String(17), unique=True)
+    # Пробіг у км (міграція 0005); порожнє — невідомий
+    mileage: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -160,5 +166,26 @@ class AiAnalysis(Base):
     # «Відбиток» вхідних даних: змінилися операції — інший відбиток
     data_version: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class CarPhoto(Base):
+    """Головне фото авто (одне на авто): стиснуте JPEG без службових даних (EXIF, геолокація).
+
+    Окрема таблиця, щоб звичайні запити до cars не тягнули з бази картинки.
+    """
+
+    __tablename__ = "car_photos"
+
+    # Одне фото на авто: номер авто — він же ключ. Видалили авто — видаляється й фото
+    car_id: Mapped[int] = mapped_column(ForeignKey("cars.id", ondelete="CASCADE"), primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+    content_type: Mapped[str] = mapped_column(String(32))
+    width: Mapped[int] = mapped_column(Integer)
+    height: Mapped[int] = mapped_column(Integer)
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    # Коли фото змінили — для адреси картинки (?v=…), щоб браузер не показував старе з кешу
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

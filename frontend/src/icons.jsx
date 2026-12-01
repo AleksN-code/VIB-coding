@@ -108,6 +108,12 @@ const PATHS = {
     </>
   ),
   close: <path d="M6 6l12 12M18 6L6 18" />,
+  camera: (
+    <>
+      <path d="M4 8h3l1.6-2.2h6.8L17 8h3v11H4z" />
+      <circle cx="12" cy="13.2" r="3.4" />
+    </>
+  ),
   // AI-аналіз
   sparkles: (
     <>
