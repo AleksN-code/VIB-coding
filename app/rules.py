@@ -27,6 +27,7 @@ MAX_AMOUNT = Decimal("9999999999.99")
 CENT = Decimal("0.01")
 MAX_NAME_LENGTH = 50  # марка й модель — String(50)
 MAX_DESCRIPTION_LENGTH = 500
+MAX_MILEAGE = 2_000_000  # км
 
 # VIN: 17 символів, латиниця й цифри, без I, O, Q
 VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
@@ -78,6 +79,17 @@ def check_description(description: str | None) -> str | None:
     if len(description) > MAX_DESCRIPTION_LENGTH:
         raise ValidationError(f"Опис — до {MAX_DESCRIPTION_LENGTH} символів.")
     return description or None
+
+
+def check_mileage(mileage: int | None) -> int | None:
+    """Пробіг у км: необов'язковий, ціле число від 0 до 2 000 000."""
+    if mileage is None:
+        return None
+    if isinstance(mileage, bool) or not isinstance(mileage, int):
+        raise ValidationError("Пробіг має бути цілим числом кілометрів, наприклад 125000.")
+    if not 0 <= mileage <= MAX_MILEAGE:
+        raise ValidationError(f"Пробіг — від 0 до {MAX_MILEAGE:,} км.".replace(",", " "))
+    return mileage
 
 
 def check_car(

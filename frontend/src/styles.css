@@ -923,6 +923,21 @@ tbody tr:hover {
   animation: fade-in 0.25s ease-out;
 }
 
+/* сторінки операцій під таблицею */
+.pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.pagination-info {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* колонка з кнопками змінити / видалити */
 .actions-col {
   width: 1%;
@@ -968,6 +983,43 @@ tbody tr:hover {
   min-width: 0;
 }
 
+/* пробіг поруч із назвою й роком — трохи легший шрифт */
+.car-mileage {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* кнопки під фото авто */
+.photo-actions {
+  margin-top: 10px;
+}
+
+.photo-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.photo-buttons label.button {
+  cursor: pointer;
+}
+
+.photo-buttons label.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* фокус клавіатурою на схованому полі вибору файлу — підсвічуємо кнопку-підпис */
+.photo-buttons input:focus-visible + label {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+.photo-actions .field-error {
+  margin-top: 6px;
+  max-width: 300px;
+}
+
 .car-actions {
   display: flex;
   flex-wrap: wrap;
@@ -994,6 +1046,247 @@ tbody tr:hover {
 
 .panel.empty p {
   margin: 0;
+}
+
+/* ---- AI-аналіз ---- */
+
+.ai-panel {
+  margin-bottom: 22px;
+  border: 1px solid transparent;
+  background:
+    linear-gradient(rgba(16, 20, 40, 0.82), rgba(16, 20, 40, 0.82)) padding-box,
+    linear-gradient(120deg, rgba(167, 139, 250, 0.55), rgba(34, 211, 238, 0.45), rgba(244, 114, 182, 0.4)) border-box;
+  box-shadow: 0 0 26px rgba(167, 139, 250, 0.14);
+}
+
+.ai-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ai-head h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-icon {
+  color: var(--violet);
+}
+
+.ai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ai-running {
+  margin: 12px 0 0;
+  color: var(--violet);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.ai-empty {
+  margin: 12px 0 0;
+}
+
+.ai-panel .form-error {
+  margin-top: 12px;
+}
+
+.ai-result {
+  margin-top: 14px;
+  transition: opacity 0.2s;
+}
+
+/* під час нового аналізу попередній результат — блідіше */
+.ai-result.is-dimmed {
+  opacity: 0.45;
+}
+
+.ai-summary {
+  margin: 0;
+  padding: 12px 16px;
+  border-left: 3px solid var(--violet);
+  border-radius: 0 12px 12px 0;
+  background: rgba(167, 139, 250, 0.08);
+  font-size: 15.5px;
+  line-height: 1.5;
+}
+
+.ai-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.ai-fact {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  border-radius: 12px;
+  background: rgba(34, 211, 238, 0.06);
+  font-size: 14px;
+}
+
+.ai-fact .icon {
+  color: var(--cyan);
+}
+
+.ai-fact.is-profit .icon,
+.ai-fact.is-profit strong {
+  color: var(--income);
+}
+
+.ai-fact.is-loss .icon,
+.ai-fact.is-loss strong {
+  color: var(--expense);
+}
+
+.ai-fact.is-warning {
+  border-color: rgba(251, 191, 36, 0.5);
+  background: rgba(251, 191, 36, 0.08);
+  color: #fde7a8;
+}
+
+.ai-fact.is-warning .icon {
+  color: var(--warning);
+}
+
+/* три колонки: категорії · ризики · поради */
+.ai-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  margin-top: 16px;
+}
+
+.ai-block h4 {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.ai-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-list p {
+  margin: 4px 0 0;
+  color: #c9d0e6;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.ai-cat-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+
+.ai-cat-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 650;
+}
+
+.ai-cat-sum {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-bar {
+  height: 5px;
+  margin-top: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(124, 140, 255, 0.14);
+}
+
+.ai-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--cyan), var(--violet));
+  box-shadow: 0 0 8px rgba(167, 139, 250, 0.6);
+}
+
+.risk-badge {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 9px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.risk-high {
+  color: var(--expense);
+  background: rgba(255, 107, 154, 0.1);
+}
+
+.risk-medium {
+  color: var(--warning);
+  background: rgba(251, 191, 36, 0.1);
+}
+
+.risk-low {
+  color: var(--cyan);
+  background: rgba(34, 211, 238, 0.08);
+}
+
+.ai-advice {
+  display: flex;
+  gap: 8px;
+}
+
+.ai-advice-icon {
+  margin-top: 2px;
+  color: var(--income);
+}
+
+.ai-meta {
+  margin: 14px 0 0;
+  font-size: 12px;
+}
+
+.ai-stale {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 0;
+  color: var(--warning);
+  font-size: 13.5px;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (max-width: 900px) {
+  .ai-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* ---- Вікно поверх сторінки (форма, підтвердження) ---- */

@@ -6,17 +6,24 @@ import {
   fetchSummary,
   fetchTransactions,
   fetchUsers,
+  deleteCarPhoto,
+  uploadCarPhoto,
   login,
   logout,
 } from "./api.js";
+import AiAnalysis from "./AiAnalysis.jsx";
 import CarForm from "./CarForm.jsx";
 import DeleteCarDialog from "./DeleteCarDialog.jsx";
 import DeleteTransactionDialog from "./DeleteTransactionDialog.jsx";
-import { formatDate, formatRate, formatUah, formatUsd, plural } from "./format.js";
+import { formatDate, formatKm, formatKmShort, formatRate, formatUah, formatUsd, plural } from "./format.js";
+import Modal from "./Modal.jsx";
 import { CATEGORY_ICON, Icon } from "./icons.jsx";
 import TransactionForm from "./TransactionForm.jsx";
 
-// Фільтри таблиці операцій: лише змінюють, що видно; дані в базі не змінюються
+// Скільки операцій на сторінці таблиці
+const PAGE_SIZE = 20;
+
+// Фільтри таблиці операцій: backend повертає лише операції обраного типу; дані в базі не змінюються
 const FILTERS = [
   { value: "all", label: "Усі" },
   { value: "income", label: "Доходи" },
@@ -205,6 +212,8 @@ export default function App() {
             </div>
           ) : (
             <>
+              {/* AI-аналіз усіх авто — згорнутий до висновку, щоб не відсувати вкладки */}
+              <AiAnalysis title="AI-аналіз усіх авто" reloadKey={reloadKey} collapsible />
               <CarTabs cars={cars} selectedId={selectedCar?.id} onAdd={() => setCarDialog({ car: null })} />
               {selectedCar && (
                 <CarView
@@ -348,9 +357,10 @@ function CarTabs({ cars, selectedId, onAdd }) {
             <span className="tab-title">
               {car.brand} {car.model}
             </span>
-            {/* Рік — окремим рядком під назвою, поруч зі статусом */}
+            {/* Рік і пробіг — окремим рядком під назвою, поруч зі статусом */}
             <span className="tab-meta">
-              {car.year} ·
+              {car.year}
+              {car.mileage != null && ` · ${formatKmShort(car.mileage)}`} ·
               <span className={`tab-status ${car.sold ? "is-sold" : "in-work"}`}>
                 <Icon name={car.sold ? "sold" : "inWork"} />
                 {car.sold ? "Продано" : "В роботі"}
@@ -415,24 +425,128 @@ function CarOutline() {
   );
 }
 
+// Власне фото авто (з бота чи сайту), а якщо його немає — фото моделі з Вікіпедії
 function CarImage({ car, className }) {
+  const src = car.photo_url ?? car.image_url;
+  // Нова адреса (фото замінили) — нова спроба показати
+  return <CarImageInner key={src ?? "none"} src={src} title={car.title} className={className} />;
+}
+
+function CarImageInner({ src, title, className }) {
   const [failed, setFailed] = useState(false);
-  if (!car.image_url || failed) {
+  if (!src || failed) {
     return (
       <span className={`${className} image-placeholder`}>
         <CarOutline />
       </span>
     );
   }
-  return <img className={className} src={car.image_url} alt={car.title} loading="lazy" onError={() => setFailed(true)} />;
+  return <img className={className} src={src} alt={title} loading="lazy" onError={() => setFailed(true)} />;
+}
+
+// Кнопки під фото авто: завантажити / замінити / видалити. Фото стискає й очищає backend
+function CarPhotoActions({ car, onChanged }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const [confirming, setConfirming] = useState(false);
+  const inputId = useId();
+
+  async function upload(event) {
+    const file = event.target.files?.[0];
+    event.target.value = ""; // щоб той самий файл можна було обрати ще раз
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setError("Оберіть фото (JPEG, PNG або WebP).");
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError("Фото завелике: максимум 15 МБ.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await uploadCarPhoto(car.id, file);
+      onChanged();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteCarPhoto(car.id);
+      setConfirming(false);
+      onChanged();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="photo-actions">
+      <div className="photo-buttons">
+        {/* Справжня кнопка вибору файлу схована; натискання на підпис відкриває вибір фото */}
+        <input
+          id={inputId}
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          className="visually-hidden"
+          onChange={upload}
+          disabled={busy}
+        />
+        <label htmlFor={inputId} className={`button button-ghost button-small ${busy ? "is-disabled" : ""}`}>
+          <Icon name="camera" />
+          {busy ? "Завантаження…" : car.photo_url ? "Замінити фото" : "Завантажити фото авто"}
+        </label>
+        {car.photo_url && (
+          <button
+            type="button"
+            className="icon-button icon-button-danger"
+            onClick={() => setConfirming(true)}
+            disabled={busy}
+            aria-label="Видалити фото авто"
+            title="Видалити фото"
+          >
+            <Icon name="trash" />
+          </button>
+        )}
+      </div>
+      {error && <p className="field-error">{error}</p>}
+
+      {confirming && (
+        <Modal title="Видалити фото авто?" onClose={() => !busy && setConfirming(false)} tone="danger">
+          <p className="muted">Знову показуватиметься загальне фото моделі з Вікіпедії — на сайті й у боті.</p>
+          <div className="form-actions">
+            <button type="button" className="button button-ghost" onClick={() => setConfirming(false)} disabled={busy}>
+              Скасувати
+            </button>
+            <button type="button" className="button button-danger" onClick={remove} disabled={busy}>
+              <Icon name="trash" />
+              {busy ? "Видалення…" : "Видалити фото"}
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
 }
 
 function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDeleteCar }) {
   const [status, setStatus] = useState("loading");
+  // Сторінка з backend: { items, total, counts, limit, offset }.
   // null — ще не завантажено; після першого завантаження таблиця лишається видимою під час оновлень
-  const [transactions, setTransactions] = useState(null);
+  const [page, setPage] = useState(null);
   const [error, setError] = useState(null);
+  // Фільтр і сторінку React лише запам'ятовує й надсилає в запит — рахує їх backend у SQL
   const [filter, setFilter] = useState("all");
+  const [offset, setOffset] = useState(0);
   // Відкрите вікно: форма (нова операція або зміна) чи підтвердження видалення
   const [editing, setEditing] = useState(null); // null | { transaction: null | {...} }
   const [deleting, setDeleting] = useState(null); // null | операція
@@ -442,13 +556,19 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
     setStatus("loading");
     setError(null);
     try {
-      setTransactions(await fetchTransactions(car.id));
+      const data = await fetchTransactions({ carId: car.id, type: filter, limit: PAGE_SIZE, offset });
+      // Сторінка спорожніла (видалили її останню операцію) — переходимо на останню наявну
+      if (data.items.length === 0 && data.total > 0 && offset > 0) {
+        setOffset(Math.floor((data.total - 1) / PAGE_SIZE) * PAGE_SIZE);
+        return;
+      }
+      setPage(data);
       setStatus("ready");
     } catch (err) {
       setError(err.message);
       setStatus("error");
     }
-  }, [car.id]);
+  }, [car.id, filter, offset]);
 
   useEffect(() => {
     load();
@@ -469,29 +589,39 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
     onChanged();
   }
 
-  const counts = {
-    all: transactions?.length ?? 0,
-    income: transactions?.filter((t) => t.type === "income").length ?? 0,
-    expense: transactions?.filter((t) => t.type === "expense").length ?? 0,
-  };
-  const visible = transactions?.filter((t) => filter === "all" || t.type === filter) ?? [];
+  // Лічильники на кнопках — з бази (COUNT по всіх операціях авто), а не з уже завантаженої сторінки
+  const counts = page?.counts ?? { all: 0, income: 0, expense: 0 };
+
+  function changeFilter(value) {
+    setFilter(value);
+    setOffset(0); // новий фільтр — з першої сторінки
+  }
 
   return (
     <section className="car">
       <div className="car-head">
         <figure className="car-photo">
           <CarImage car={car} className="car-image" />
-          {car.image_page_url && (
-            <figcaption>
-              Фото моделі:{" "}
-              <a href={car.image_page_url} target="_blank" rel="noreferrer">
-                Вікіпедія — {car.image_page_title}
-              </a>
-            </figcaption>
+          {car.photo_url ? (
+            <figcaption>Фото авто</figcaption>
+          ) : (
+            car.image_page_url && (
+              <figcaption>
+                Фото моделі:{" "}
+                <a href={car.image_page_url} target="_blank" rel="noreferrer">
+                  Вікіпедія — {car.image_page_title}
+                </a>
+              </figcaption>
+            )
           )}
+          <CarPhotoActions car={car} onChanged={onChanged} />
         </figure>
         <div className="car-info">
-          <h2>{car.title}</h2>
+          {/* Назва, рік і пробіг — поруч */}
+          <h2>
+            {car.title}
+            {car.mileage != null && <span className="car-mileage"> · {formatKm(car.mileage)}</span>}
+          </h2>
           {car.vin && <p className="muted">VIN: {car.vin}</p>}
           <p className="muted">Власник: {car.owner}</p>
           <p className={`car-status ${car.sold ? "is-sold" : "in-work"}`}>
@@ -531,6 +661,8 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
         />
       </div>
 
+      <AiAnalysis carId={car.id} title={`AI-аналіз · ${car.title}`} reloadKey={reloadKey} />
+
       <div className="panel">
         <div className="panel-head">
           <h3>
@@ -545,7 +677,7 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
                   type="button"
                   className={`filter filter-${f.value} ${filter === f.value ? "is-active" : ""}`}
                   aria-pressed={filter === f.value}
-                  onClick={() => setFilter(f.value)}
+                  onClick={() => changeFilter(f.value)}
                 >
                   {f.label}
                   <span className="filter-count">{counts[f.value]}</span>
@@ -561,14 +693,17 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
 
         <Notice text={notice} />
         {status === "error" && <ErrorBox message={error} onRetry={load} />}
-        {transactions && status !== "error" && (
-          <TransactionsTable
-            transactions={visible}
-            totalCount={transactions.length}
-            filter={filter}
-            onEdit={(t) => setEditing({ transaction: t })}
-            onDelete={setDeleting}
-          />
+        {page && status !== "error" && (
+          <>
+            <TransactionsTable
+              transactions={page.items}
+              totalCount={page.counts.all}
+              filter={filter}
+              onEdit={(t) => setEditing({ transaction: t })}
+              onDelete={setDeleting}
+            />
+            <Pagination page={page} disabled={status === "loading"} onChange={setOffset} />
+          </>
         )}
       </div>
 
@@ -606,6 +741,35 @@ function SummaryCard({ title, icon, tone, money, placeholder, hint }) {
         <div className="card-empty">{placeholder}</div>
       )}
     </div>
+  );
+}
+
+// Сторінки операцій: «1–20 з 45», кнопки «Новіші / Старіші». Лише просять іншу сторінку в backend.
+function Pagination({ page, disabled, onChange }) {
+  const { total, limit, offset, items } = page;
+  if (total <= limit) return null;
+  return (
+    <nav className="pagination" aria-label="Сторінки операцій">
+      <button
+        type="button"
+        className="button button-ghost button-small"
+        disabled={disabled || offset === 0}
+        onClick={() => onChange(Math.max(0, offset - limit))}
+      >
+        ← Новіші
+      </button>
+      <span className="muted pagination-info">
+        {offset + 1}–{offset + items.length} з {total}
+      </span>
+      <button
+        type="button"
+        className="button button-ghost button-small"
+        disabled={disabled || offset + limit >= total}
+        onClick={() => onChange(offset + limit)}
+      >
+        Старіші →
+      </button>
+    </nav>
   );
 }
 

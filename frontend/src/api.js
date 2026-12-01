@@ -16,12 +16,14 @@ export class ApiError extends Error {
 }
 
 async function request(method, path, body) {
+  // Файл (фото) — як FormData: браузер сам поставить потрібний Content-Type
+  const isForm = body instanceof FormData;
   let response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method,
-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: body === undefined || isForm ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : isForm ? body : JSON.stringify(body),
     });
   } catch {
     throw new ApiError("Немає з'єднання з backend API.", 0);
@@ -65,8 +67,14 @@ export const fetchSummary = () => request("GET", "/api/summary");
 export const fetchCars = () => request("GET", "/api/cars");
 export const fetchCategories = () => request("GET", "/api/categories");
 export const fetchUsers = () => request("GET", "/api/users");
-export const fetchTransactions = (carId) =>
-  request("GET", carId == null ? "/api/transactions" : `/api/transactions?car_id=${encodeURIComponent(carId)}`);
+// Одна сторінка операцій: фільтр і сторінки рахує backend у SQL.
+// Відповідь: { items, total, counts: { all, income, expense }, limit, offset }
+export function fetchTransactions({ carId, type, limit = 20, offset = 0 } = {}) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (carId != null) params.set("car_id", String(carId));
+  if (type && type !== "all") params.set("type", type);
+  return request("GET", `/api/transactions?${params}`);
+}
 
 // ---- Зміни: React-форма → API → перевірка → SQLAlchemy → Neon ----
 // data: { car_id, type, category_id, date, amount, currency, description }
@@ -74,8 +82,25 @@ export const createTransaction = (data) => request("POST", "/api/transactions", 
 export const updateTransaction = (id, data) => request("PUT", `/api/transactions/${encodeURIComponent(id)}`, data);
 export const deleteTransaction = (id) => request("DELETE", `/api/transactions/${encodeURIComponent(id)}`);
 
+// ---- AI-аналіз (Gemini викликає лише backend; ключа frontend не знає) ----
+// carId = null — аналіз усіх авто разом
+const carQuery = (carId) => (carId == null ? "" : `?car_id=${encodeURIComponent(carId)}`);
+// Останній збережений аналіз — без запиту до Gemini; null — аналізу ще не було
+export const fetchAnalysis = (carId) => request("GET", `/api/ai/analysis${carQuery(carId)}`);
+// Новий аналіз — лише за натисканням кнопки
+export const runAnalysis = (carId) =>
+  request("POST", "/api/ai/analyze-transactions", carId == null ? {} : { car_id: carId });
+
 // data: { owner_id, brand, model, year, vin }
 export const createCar = (data) => request("POST", "/api/cars", data);
 export const updateCar = (id, data) => request("PUT", `/api/cars/${encodeURIComponent(id)}`, data);
 // Разом з усіма операціями авто
 export const deleteCar = (id) => request("DELETE", `/api/cars/${encodeURIComponent(id)}`);
+
+// Фото авто: backend стискає його й прибирає службові дані (геолокацію); одне фото на авто
+export function uploadCarPhoto(carId, file) {
+  const form = new FormData();
+  form.append("photo", file);
+  return request("PUT", `/api/cars/${encodeURIComponent(carId)}/photo`, form);
+}
+export const deleteCarPhoto = (carId) => request("DELETE", `/api/cars/${encodeURIComponent(carId)}/photo`);

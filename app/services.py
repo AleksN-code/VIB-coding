@@ -21,13 +21,14 @@ import logging
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, func, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import crud, nbu, rules
+from app import crud, nbu, photos, rules
 from app.errors import ConflictError, NotFoundError, RateUnavailableError, ValidationError
-from app.models import EXPENSE, INCOME, Car, Category, Transaction, User
+from app.models import EXPENSE, INCOME, Car, CarPhoto, Category, Transaction, User
 
 logger = logging.getLogger(__name__)
 
@@ -109,14 +110,25 @@ async def _save_car(session: AsyncSession, car: Car, **fields) -> None:
 # ---------- Авто ----------
 
 
+# «Не змінювати»: значення за замовчуванням, щоб зміна, наприклад, лише року не стирала пробіг
+KEEP = object()
+
+
 async def create_car(
-    session: AsyncSession, owner_id: int, brand: str, model: str, year: int, vin: str | None
+    session: AsyncSession,
+    owner_id: int,
+    brand: str,
+    model: str,
+    year: int,
+    vin: str | None,
+    mileage: int | None = None,
 ) -> Car:
     """Нове авто користувача owner_id."""
     brand, model, year, vin = rules.check_car(brand, model, year, vin)
+    mileage = rules.check_mileage(mileage)
     await _user(session, owner_id)
     car = Car(user_id=owner_id)
-    await _save_car(session, car, brand=brand, model=model, year=year, vin=vin)
+    await _save_car(session, car, brand=brand, model=model, year=year, vin=vin, mileage=mileage)
     return car
 
 
@@ -129,15 +141,19 @@ async def update_car(
     vin: str | None,
     owner_id: int | None = None,
     new_owner_id: int | None = None,
+    mileage=KEEP,
 ) -> Car:
-    """Змінює марку, модель, рік і VIN; суми операцій не змінюються.
+    """Змінює марку, модель, рік, VIN і пробіг; суми операцій не змінюються.
 
+    mileage — не передали: пробіг лишається як був; None — стерти; число — новий пробіг.
     new_owner_id — передати авто іншому користувачу (лише web-адмінка). Операції авто
     переходять разом з ним: вони завжди належать власнику авто.
     """
     brand, model, year, vin = rules.check_car(brand, model, year, vin)
     car = await _car(session, car_id, owner_id, lock=True)
     fields = {"brand": brand, "model": model, "year": year, "vin": vin}
+    if mileage is not KEEP:
+        fields["mileage"] = rules.check_mileage(mileage)
     if new_owner_id is not None and new_owner_id != car.user_id:
         await _user(session, new_owner_id)
         fields["user_id"] = new_owner_id
@@ -280,3 +296,48 @@ async def delete_transaction(
     await session.delete(transaction)
     await session.flush()
     return transaction
+
+
+# ---------- Фото авто ----------
+
+
+async def set_car_photo(
+    session: AsyncSession, car_id: int, data: bytes, owner_id: int | None = None
+) -> CarPhoto:
+    """Зберігає головне фото авто (замінює попереднє). Фото стискається й очищається
+    від службових даних (EXIF, геолокація) — app/photos.py."""
+    car = await _car(session, car_id, owner_id)
+    # Обробка картинки — робота для процесора: в окремому потоці, щоб не зупиняти бота й API
+    processed = await asyncio.to_thread(photos.process_photo, data)
+    values = {
+        "content": processed.content,
+        "content_type": processed.content_type,
+        "width": processed.width,
+        "height": processed.height,
+        "size_bytes": len(processed.content),
+    }
+    # Одне фото на авто: є — замінюємо, немає — додаємо (одним запитом)
+    stmt = (
+        pg_insert(CarPhoto)
+        .values(car_id=car.id, **values)
+        .on_conflict_do_update(index_elements=[CarPhoto.car_id], set_={**values, "updated_at": func.now()})
+        .returning(CarPhoto)
+        .execution_options(populate_existing=True)
+    )
+    try:
+        return (await session.scalars(stmt)).one()
+    except IntegrityError as error:  # авто видалили, поки обробляли фото
+        raise NotFoundError("Авто не знайдено.") from error
+
+
+async def delete_car_photo(session: AsyncSession, car_id: int, owner_id: int | None = None) -> bool:
+    """Видаляє фото авто. Повертає, чи було фото."""
+    car = await _car(session, car_id, owner_id)
+    result = await session.execute(delete(CarPhoto).where(CarPhoto.car_id == car.id))
+    return result.rowcount > 0
+
+
+async def get_car_photo(session: AsyncSession, car_id: int, owner_id: int | None = None) -> CarPhoto | None:
+    """Фото авто разом із вмістом (для показу). None — фото ще немає."""
+    car = await _car(session, car_id, owner_id)
+    return await session.get(CarPhoto, car.id)

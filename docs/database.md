@@ -13,9 +13,11 @@
 
 ![Схема бази в dbdiagram](../images/dbdiagram.png)
 
+Скріншот зроблено до появи таблиці `ai_analyses` (міграція `0004`) — повна актуальна схема в блоці [DBML](#схема-в-коді-dbml) нижче.
+
 ## Таблиці
 
-Чотири таблиці. В усіх є:
+Шість таблиць: чотири основні, `ai_analyses` для збережених AI-аналізів і `car_photos` для фото авто. Майже в усіх є:
 
 - `id` — унікальний номер запису, база призначає його сама;
 - `created_at` — дата й час створення запису з часовим поясом, база ставить його сама.
@@ -46,6 +48,7 @@
 | `model` | varchar(50) | так | модель, напр. X5 |
 | `year` | smallint | так | рік випуску |
 | `vin` | varchar(17) | ні, **унікальне** | VIN-код; може бути ще невідомий, але два авто з однаковим VIN бути не можуть |
+| `mileage` | integer | ні | пробіг, км; `CHECK`: від 0 до 2 000 000. Показується поруч із назвою й роком: «BMW X6 2020 · 125 000 км» |
 | `created_at` | timestamptz | так | коли авто додали |
 
 Статус «продано» окремо не зберігається: авто продане, якщо в нього є операція в категорії доходу «Продаж авто».
@@ -95,12 +98,50 @@
 - Курс і суми в обох валютах **фіксуються в момент запису** й більше не змінюються. Підсумки рахуються з `amount_uah` і `amount_usd`.
 - Гроші — `numeric`, а не `float`: рахуються точно, до копійки. Округлення до цілого — лише у відображенні (бот, адмінка).
 - Правила на рівні бази (`CHECK`): `amount > 0`, `usd_rate > 0`, `currency in ('UAH', 'USD')`.
-- Індекси: `(user_id, created_at)` — операції користувача; `operation_date` — сортування за датою операції.
+- Індекси: `(user_id, created_at)` — операції користувача; `operation_date` — сортування за датою операції; `(car_id, operation_date DESC, id DESC)` — операції одного авто сторінками, нові зверху (адмінка й бот).
+
+### car_photos — головне фото авто
+
+Одне фото на авто, спільне для сайту й бота. Окрема таблиця, а не колонка в `cars`: звичайні запити до авто (списки, підсумки) не тягнуть із бази сотні кілобайт картинок.
+
+| Поле | Тип | Обов'язкове | Опис |
+|---|---|---|---|
+| `car_id` | bigint | так, **ключ** | → `cars.id`; одне фото на авто. Видалили авто — фото видаляється (`ON DELETE CASCADE`) |
+| `content` | bytea | так | сам JPEG: зменшений до 1600 px, **без EXIF і геолокації** (обробка — `app/photos.py`) |
+| `content_type` | varchar(32) | так | `image/jpeg` |
+| `width`, `height` | integer | так | розмір після обробки, px |
+| `size_bytes` | integer | так | розмір файлу (~50–400 КБ) |
+| `updated_at` | timestamptz | так | коли фото змінили — для адреси `/api/cars/{id}/photo?v=…`, щоб браузер не показував старе фото з кешу |
+
+Місце: 100 авто з фото — приблизно 30–40 МБ.
+
+### ai_analyses — збережені AI-аналізи (Gemini)
+
+Кожен запуск AI-аналізу зберігається; показується останній. Так аналіз видно одразу, без нового запиту до Gemini (квота й секунди очікування), і він спільний для адмінки й бота.
+
+| Поле | Тип | Обов'язкове | Опис |
+|---|---|---|---|
+| `id` | bigint | так | номер аналізу |
+| `scope` | varchar(10) | так | `car` — одне авто, `portfolio` — усі авто разом |
+| `car_id` | bigint | для `car` | → `cars.id`; видалили авто — його аналізи видаляються (`ON DELETE CASCADE`) |
+| `user_id` | bigint | ні | для `portfolio`: чиї авто аналізували (бот — свої); порожнє — усі авто всіх користувачів (адмінка). → `users.id`, `ON DELETE CASCADE` |
+| `model` | varchar(64) | так | якою моделлю Gemini зроблено (основна чи запасна) |
+| `facts` | jsonb | так | цифри, пораховані backend-ом у SQL: витрати, дохід, прибуток, ціна беззбитковості, категорії з сумами й частками, чи записано купівлю |
+| `result` | jsonb | так | перевірена відповідь моделі: `summary`, `categories`, `risks`, `advice` |
+| `data_version` | varchar(64) | так | відбиток (SHA-256) вхідних даних: інший — операції змінилися після аналізу |
+| `created_at` | timestamptz | так | коли зроблено аналіз |
+
+- `CHECK`: `scope in ('car', 'portfolio')`; аналіз `car` — завжди з `car_id`, `portfolio` — без нього.
+- Індекси: `(car_id, created_at DESC)` — останній аналіз авто; `(scope, user_id, created_at DESC)` — останній аналіз усіх авто.
+- `jsonb`, а не окремі колонки: структура відповіді AI може розвиватися (нові поля), а читається вона завжди цілим документом.
 
 ## Зв'язки між таблицями
 
 | Зв'язок | Тип | Що означає |
 |---|---|---|
+| `cars` → `ai_analyses` | один до багатьох | у авто багато аналізів, показується останній |
+| `cars` → `car_photos` | один до одного, **необов'язковий** | в авто щонайбільше одне головне фото |
+| `users` → `ai_analyses` | один до багатьох, **необов'язковий** | аналізи «усіх авто» користувача бота |
 | `users` → `cars` | один до багатьох | один користувач веде облік багатьох авто; кожне авто має одного власника запису |
 | `users` → `transactions` | один до багатьох | один користувач записує багато операцій; кожна операція — рівно одного користувача |
 | `cars` → `transactions` | один до багатьох, **необов'язковий** | на одне авто — багато витрат і (після продажу) один дохід; операція може бути й без авто |
@@ -122,6 +163,9 @@
 |---|---|
 | `0001_initial` | початкова схема: 4 таблиці й 6 категорій витрат |
 | `0002_income_currency_date` | тип категорії й «Продаж авто»; у `transactions` — дата операції, валюта, курс НБУ, суми в грн і $. Наявні операції стали гривневими з датою запису й курсом НБУ на неї |
+| `0003_transactions_car_index` | індекс `ix_transactions_car_date (car_id, operation_date DESC, id DESC)`: фільтр і сторінки операцій авто рахуються в SQL швидко, без перегляду всієї таблиці |
+| `0004_ai_analyses` | таблиця `ai_analyses` для збережених AI-аналізів (Gemini) |
+| `0005_car_mileage_photo` | `cars.mileage` (пробіг, км) і таблиця `car_photos` для головного фото авто |
 
 Команди (у Docker):
 
@@ -169,6 +213,7 @@ Table cars {
   model varchar(50) [not null, note: 'модель, напр. X5']
   year smallint [not null, note: 'рік випуску']
   vin varchar(17) [unique, note: 'VIN-код, 17 символів; може бути ще невідомий']
+  mileage integer [note: 'пробіг, км; 0 … 2 000 000']
   created_at timestamptz [not null, default: `now()`]
 
   Note: 'Авто, які користувач пригнав, ремонтує або продає'
@@ -200,8 +245,40 @@ Table transactions {
   indexes {
     (user_id, created_at) [name: 'ix_transactions_user_created']
     operation_date [name: 'ix_transactions_operation_date']
+    (car_id, operation_date, id) [name: 'ix_transactions_car_date', note: 'operation_date і id — DESC']
   }
 
   Note: 'Фінансові операції: витрати на авто й дохід від продажу'
+}
+
+Table car_photos {
+  car_id bigint [pk, ref: - cars.id, note: 'одне фото на авто; ON DELETE CASCADE']
+  content bytea [not null, note: 'JPEG до 1600 px, без EXIF і геолокації']
+  content_type varchar(32) [not null]
+  width integer [not null]
+  height integer [not null]
+  size_bytes integer [not null]
+  updated_at timestamptz [not null, default: `now()`]
+
+  Note: 'Головне фото авто — спільне для сайту й бота'
+}
+
+Table ai_analyses {
+  id bigint [pk, increment]
+  scope varchar(10) [not null, note: 'car — одне авто, portfolio — усі авто']
+  car_id bigint [ref: > cars.id, note: 'для scope = car; ON DELETE CASCADE']
+  user_id bigint [ref: > users.id, note: 'для portfolio: чиї авто; порожнє — усі (адмінка); ON DELETE CASCADE']
+  model varchar(64) [not null, note: 'модель Gemini, яка відповіла']
+  facts jsonb [not null, note: 'цифри з SQL, на які спирається аналіз']
+  result jsonb [not null, note: 'перевірена відповідь моделі']
+  data_version varchar(64) [not null, note: 'відбиток вхідних даних']
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (car_id, created_at) [name: 'ix_ai_analyses_car', note: 'created_at — DESC']
+    (scope, user_id, created_at) [name: 'ix_ai_analyses_portfolio', note: 'created_at — DESC']
+  }
+
+  Note: 'Збережені AI-аналізи (Gemini): показується останній'
 }
 ```

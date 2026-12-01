@@ -27,3 +27,19 @@ class ConflictError(AppError):
 
 class RateUnavailableError(AppError):
     """Курс НБУ отримати не вдалося — операцію без правильного курсу не записуємо. (API: 503)"""
+
+
+class AiUnavailableError(AppError):
+    """AI-аналіз зараз неможливий: немає ключа, модель перевантажена чи не відповіла. (API: 503)"""
+
+
+class AiQuotaError(AppError):
+    """Вичерпано ліміт безкоштовних запитів до Gemini — потрібно зачекати. (API: 429)"""
+
+
+class AiBadResponseError(AppError):
+    """Модель повернула відповідь, яка не пройшла перевірку (не та структура, вигадані категорії). (API: 502)"""
+
+
+class AiBusyError(AppError):
+    """Аналіз цих даних уже виконується — повторний запуск заблоковано. (API: 409)"""

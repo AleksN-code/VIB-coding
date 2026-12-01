@@ -26,6 +26,15 @@ export function formatDate(isoDate) {
   return `${day}.${month}.${year}`;
 }
 
+// Пробіг: 125000 → "125 000 км"; коротко для вкладки — "125 тис. км"
+export function formatKm(value) {
+  return `${whole.format(value)} км`;
+}
+
+export function formatKmShort(value) {
+  return value >= 1000 ? `${whole.format(Math.round(value / 1000))} тис. км` : `${whole.format(value)} км`;
+}
+
 // Українські відмінки після числа: plural(1, "операцію", "операції", "операцій") → "1 операцію",
 // 3 → "3 операції", 5 / 11 / 12 → "5 операцій"
 export function plural(n, one, few, many) {

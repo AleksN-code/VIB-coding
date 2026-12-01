@@ -7,6 +7,9 @@ import Modal from "./Modal.jsx";
 const MAX_NAME = 50;
 const MIN_YEAR = 1950;
 const VIN_RE = /^[A-HJ-NPR-Z0-9]{17}$/; // 17 символів, латиниця й цифри, без I, O, Q
+const MAX_MILEAGE = 2_000_000;
+// Пробіл між тисячами («125 000») — допустимий, прибираємо його
+const cleanMileage = (text) => text.replace(/[\s ]/g, "");
 
 function validate(values) {
   const errors = {};
@@ -30,6 +33,10 @@ function validate(values) {
   } else if (!/^\d{4}$/.test(year) || Number(year) < MIN_YEAR || Number(year) > maxYear) {
     errors.year = `Рік випуску — від ${MIN_YEAR} до ${maxYear}, наприклад 2018.`;
   }
+  const mileage = cleanMileage(values.mileage);
+  if (mileage && (!/^\d{1,7}$/.test(mileage) || Number(mileage) > MAX_MILEAGE)) {
+    errors.mileage = "Пробіг — ціле число кілометрів від 0 до 2 000 000, наприклад 125000.";
+  }
   const vin = values.vin.trim();
   if (vin && !VIN_RE.test(vin)) {
     errors.vin = "VIN — 17 символів: латинські літери (без I, O, Q) і цифри.";
@@ -46,6 +53,7 @@ export default function CarForm({ car, users, onClose, onSaved }) {
     brand: car?.brand ?? "",
     model: car?.model ?? "",
     year: car ? String(car.year) : "",
+    mileage: car?.mileage != null ? String(car.mileage) : "",
     vin: car?.vin ?? "",
   }));
   const [errors, setErrors] = useState({});
@@ -80,6 +88,7 @@ export default function CarForm({ car, users, onClose, onSaved }) {
       brand: values.brand.trim(),
       model: values.model.trim(),
       year: Number(values.year.trim()),
+      mileage: cleanMileage(values.mileage) ? Number(cleanMileage(values.mileage)) : null,
       vin: values.vin.trim() || null,
     };
     try {
@@ -168,22 +177,38 @@ export default function CarForm({ car, users, onClose, onSaved }) {
             {fieldError("year")}
           </div>
           <div className="field">
-            <label htmlFor={`${uid}-vin`}>
-              VIN <span className="muted">— необов'язково</span>
+            <label htmlFor={`${uid}-mileage`}>
+              Пробіг, км <span className="muted">— необов'язково</span>
             </label>
             <input
-              {...fieldProps("vin")}
-              className="vin-input"
-              maxLength={17}
+              {...fieldProps("mileage")}
+              inputMode="numeric"
+              maxLength={9}
               autoComplete="off"
-              spellCheck={false}
-              placeholder="17 символів"
-              value={values.vin}
-              // VIN завжди великими літерами
-              onChange={(e) => change("vin", e.target.value.toUpperCase())}
+              placeholder="125000"
+              value={values.mileage}
+              onChange={(e) => change("mileage", e.target.value)}
             />
-            {fieldError("vin")}
+            {fieldError("mileage")}
           </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor={`${uid}-vin`}>
+            VIN <span className="muted">— необов'язково</span>
+          </label>
+          <input
+            {...fieldProps("vin")}
+            className="vin-input"
+            maxLength={17}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="17 символів"
+            value={values.vin}
+            // VIN завжди великими літерами
+            onChange={(e) => change("vin", e.target.value.toUpperCase())}
+          />
+          {fieldError("vin")}
         </div>
 
         {serverError && (

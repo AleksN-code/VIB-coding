@@ -23,7 +23,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Path, Query, Request, Response
+from fastapi import FastAPI, File, Path, Query, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -34,9 +34,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import auth
 from api.car_images import find_car_image
-from app import db, services
-from app.errors import AppError, ConflictError, NotFoundError, RateUnavailableError, ValidationError
-from app.models import EXPENSE, INCOME, Car, Category, Transaction, User
+from app import ai, db, photos, services
+from app.errors import (
+    AiBadResponseError,
+    AiBusyError,
+    AiQuotaError,
+    AiUnavailableError,
+    AppError,
+    ConflictError,
+    NotFoundError,
+    RateUnavailableError,
+    ValidationError,
+)
+from app.models import EXPENSE, INCOME, Car, CarPhoto, Category, Transaction, User
 
 load_dotenv()
 
@@ -81,6 +91,10 @@ ERROR_STATUS = {
     NotFoundError: 404,  # немає такого авто / операції / категорії
     ConflictError: 409,  # суперечить записаному: другий продаж авто
     RateUnavailableError: 503,  # сайт НБУ не відповів
+    AiUnavailableError: 503,  # Gemini не налаштовано, перевантажений чи не відповів
+    AiQuotaError: 429,  # вичерпано безкоштовний ліміт Gemini
+    AiBadResponseError: 502,  # відповідь моделі не пройшла перевірку
+    AiBusyError: 409,  # аналіз цих даних уже виконується
 }
 
 # Якщо дані не пройшли навіть перевірку формату (не число, не та дата, поле відсутнє)
@@ -98,7 +112,10 @@ FIELD_ERRORS = {
     "model": "Вкажіть модель авто.",
     "year": "Рік випуску має бути числом, наприклад 2018.",
     "vin": "VIN має бути текстом.",
+    "mileage": "Пробіг має бути цілим числом кілометрів, наприклад 125000.",
+    "photo": "Оберіть файл з фото авто.",
     "limit": "limit — ціле число від 1 до 500.",
+    "offset": "offset — ціле число від 0.",
     "password": "Введіть пароль.",
 }
 
@@ -226,6 +243,7 @@ class CarIn(BaseModel):
     model: str = Field(description="Модель, до 50 символів", examples=["X5"])
     year: int = Field(description="Рік випуску", examples=[2018])
     vin: str | None = Field(default=None, description="Необов'язково: 17 символів, без I, O, Q")
+    mileage: int | None = Field(default=None, description="Необов'язково: пробіг, км (0 … 2 000 000)", examples=[125000])
 
 
 class CarSavedOut(BaseModel):
@@ -237,6 +255,7 @@ class CarSavedOut(BaseModel):
     model: str
     year: int
     vin: str | None
+    mileage: int | None
     owner_id: int
     owner: str
 
@@ -248,8 +267,13 @@ class CarOut(BaseModel):
     model: str
     year: int
     vin: str | None
+    # Пробіг, км; None — не вказано
+    mileage: int | None
     owner_id: int
     owner: str
+    # Власне фото авто (з бота чи сайту) — адреса з ?v=…, щоб після заміни не показувалось старе з кешу.
+    # None — фото немає, тоді показуємо фото моделі з Вікіпедії (image_url)
+    photo_url: str | None
     sold: bool
     sale_date: date | None
     expenses: MoneyOut
@@ -319,29 +343,81 @@ async def logout() -> Response:
     return response
 
 
+class TypeCounts(BaseModel):
+    """Скільки операцій кожного типу — для лічильників на кнопках фільтра."""
+
+    all: int
+    income: int
+    expense: int
+
+
+class TransactionPage(BaseModel):
+    """Одна сторінка операцій. Фільтр і сторінки рахує база (SQL), а не браузер."""
+
+    items: list[TransactionOut]
+    # Скільки операцій підходить під фільтр — щоб показати «1–20 з 45» і кнопки сторінок
+    total: int
+    # Лічильники всіх типів (без урахування type) — для кнопок «Усі / Доходи / Витрати»
+    counts: TypeCounts
+    limit: int
+    offset: int
+
+
 @app.get(
     "/api/transactions",
-    response_model=list[TransactionOut],
-    summary="Список фінансових операцій",
-    description="Нові зверху (за датою операції). Типи: income — дохід (продаж авто), expense — витрата.",
+    response_model=TransactionPage,
+    summary="Операції сторінками",
+    description=(
+        "Нові зверху (за датою операції). Фільтр за типом і сторінки рахуються в SQL: "
+        "income — дохід (продаж авто), expense — витрата. "
+        "Приклад: ?car_id=4&type=expense&limit=20&offset=20 — друга сторінка витрат авто 4."
+    ),
 )
 async def list_transactions(
-    limit: Annotated[int, Query(ge=1, le=500, description="Скільки операцій повернути")] = 100,
     car_id: Annotated[int | None, Query(description="Лише операції цього авто")] = None,
-) -> list[TransactionOut]:
-    stmt = (
+    type: Annotated[
+        Literal["income", "expense"] | None, Query(description="Лише доходи або лише витрати")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500, description="Скільки операцій на сторінці")] = 20,
+    offset: Annotated[int, Query(ge=0, description="Скільки операцій пропустити (початок сторінки)")] = 0,
+) -> TransactionPage:
+    # Умови, спільні для сторінки й лічильників
+    where = [Transaction.car_id == car_id] if car_id is not None else []
+
+    page_stmt = (
         select(Transaction, Category, Car)
         .join(Category, Category.id == Transaction.category_id)
         .outerjoin(Car, Car.id == Transaction.car_id)
+        .where(*where)
         .order_by(Transaction.operation_date.desc(), Transaction.id.desc())
         .limit(limit)
+        .offset(offset)
     )
-    if car_id is not None:
-        stmt = stmt.where(Transaction.car_id == car_id)
-    async with db.session_factory() as session:
-        rows = (await session.execute(stmt)).all()
+    if type is not None:
+        page_stmt = page_stmt.where(Category.type == type)
 
-    return [transaction_out(t, category, car) for t, category, car in rows]
+    # Лічильники по типах — одним запитом GROUP BY, з бази, а не з уже завантажених рядків
+    counts_stmt = (
+        select(Category.type, func.count(Transaction.id))
+        .join(Category, Category.id == Transaction.category_id)
+        .where(*where)
+        .group_by(Category.type)
+    )
+
+    async with db.session_factory() as session:
+        rows = (await session.execute(page_stmt)).all()
+        by_type = dict((await session.execute(counts_stmt)).all())
+
+    counts = TypeCounts(
+        all=sum(by_type.values()), income=by_type.get(INCOME, 0), expense=by_type.get(EXPENSE, 0)
+    )
+    return TransactionPage(
+        items=[transaction_out(t, category, car) for t, category, car in rows],
+        total=counts.all if type is None else getattr(counts, type),
+        counts=counts,
+        limit=limit,
+        offset=offset,
+    )
 
 
 def transaction_out(t: Transaction, category: Category, car: Car | None) -> TransactionOut:
@@ -534,16 +610,22 @@ async def list_cars() -> list[CarOut]:
         totals_rows = (await session.execute(totals_stmt)).all()
     cars = [car for car, _ in cars_rows]
     owners = {car.id: user for car, user in cars_rows}
+    # Власні фото: лише номер авто й час зміни, без самої картинки
+    async with db.session_factory() as session:
+        photo_versions = dict((await session.execute(select(CarPhoto.car_id, CarPhoto.updated_at))).all())
 
     # {car_id: {type: (uah, usd, count, last_date)}}
     totals: dict[int, dict[str, tuple]] = {}
     for car_id, type_, total_uah, total_usd, n, last_date in totals_rows:
         totals.setdefault(car_id, {})[type_] = (Decimal(total_uah), Decimal(total_usd), n, last_date)
 
-    # Картинки з Вікіпедії — паралельно; кешуються, тож повільним буде лише перший запит
-    images = await asyncio.gather(
-        *(asyncio.to_thread(find_car_image, car.brand, car.model) for car in cars)
-    )
+    # Картинки з Вікіпедії — лише для авто без власного фото; паралельно й з кешем
+    async def wiki_image(car: Car):
+        if car.id in photo_versions:
+            return None
+        return await asyncio.to_thread(find_car_image, car.brand, car.model)
+
+    images = await asyncio.gather(*(wiki_image(car) for car in cars))
 
     result = []
     for car, image in zip(cars, images):
@@ -559,8 +641,10 @@ async def list_cars() -> list[CarOut]:
                 model=car.model,
                 year=car.year,
                 vin=car.vin,
+                mileage=car.mileage,
                 owner_id=car.user_id,
                 owner=user_name(owners[car.id]),
+                photo_url=photo_url(car.id, photo_versions.get(car.id)),
                 sold=sold,
                 sale_date=sale_date,
                 expenses=MoneyOut(uah=exp_uah, usd=exp_usd),
@@ -592,6 +676,7 @@ def car_saved_out(car: Car, owner: User) -> CarSavedOut:
         model=car.model,
         year=car.year,
         vin=car.vin,
+        mileage=car.mileage,
         owner_id=car.user_id,
         owner=user_name(owner),
     )
@@ -626,7 +711,9 @@ async def list_users() -> list[UserOut]:
 )
 async def create_car(body: CarIn) -> CarSavedOut:
     async with db.session_factory() as session:
-        car = await services.create_car(session, body.owner_id, body.brand, body.model, body.year, body.vin)
+        car = await services.create_car(
+            session, body.owner_id, body.brand, body.model, body.year, body.vin, mileage=body.mileage
+        )
         await session.commit()
         owner = await session.get(User, car.user_id)
     logger.info("Додано авто id=%s власник user_id=%s", car.id, car.user_id)
@@ -646,7 +733,8 @@ async def create_car(body: CarIn) -> CarSavedOut:
 async def update_car(car_id: Annotated[int, Path(description="Номер авто")], body: CarIn) -> CarSavedOut:
     async with db.session_factory() as session:
         car = await services.update_car(
-            session, car_id, body.brand, body.model, body.year, body.vin, new_owner_id=body.owner_id
+            session, car_id, body.brand, body.model, body.year, body.vin,
+            new_owner_id=body.owner_id, mileage=body.mileage,
         )
         await session.commit()
         owner = await session.get(User, car.user_id)
@@ -666,4 +754,129 @@ async def delete_car(car_id: Annotated[int, Path(description="Номер авт�
         removed = await services.delete_car(session, car_id)
         await session.commit()
     logger.info("Видалено авто id=%s разом з %s операціями", car_id, removed)
+    return Response(status_code=204)
+
+
+# ---------- AI-аналіз (Gemini) ----------
+
+
+class AnalyzeIn(BaseModel):
+    car_id: int | None = Field(default=None, description="Авто; порожнє — аналіз усіх авто разом")
+
+
+AI_ERROR_RESPONSES = {
+    404: {"description": "Авто не знайдено"},
+    409: {"description": "Аналіз цих даних уже виконується"},
+    422: {"description": "Операцій ще немає"},
+    429: {"description": "Вичерпано ліміт безкоштовних запитів до Gemini"},
+    502: {"description": "Відповідь моделі не пройшла перевірку"},
+    503: {"description": "Gemini не налаштовано, перевантажений чи не відповів"},
+}
+
+
+@app.post(
+    "/api/ai/analyze-transactions",
+    response_model=ai.AnalysisView,
+    summary="Запустити AI-аналіз операцій",
+    description=(
+        "Backend читає операції з Neon, рахує цифри в SQL, викликає Gemini (відповідь — строго JSON "
+        "за схемою), перевіряє відповідь і зберігає її. car_id — одне авто; без car_id — усі авто. "
+        "Запускається лише вручну; поки аналіз виконується, повторний запуск заблоковано."
+    ),
+    responses=AI_ERROR_RESPONSES,
+)
+async def analyze_transactions(body: AnalyzeIn) -> ai.AnalysisView:
+    return await ai.analyze(car_id=body.car_id)
+
+
+@app.get(
+    "/api/ai/analysis",
+    response_model=ai.AnalysisView | None,
+    summary="Останній збережений AI-аналіз",
+    description="Без запиту до Gemini. null — аналізу ще не було. stale = true — операції змінилися після аналізу.",
+    responses={404: {"description": "Авто не знайдено"}},
+)
+async def latest_analysis(
+    car_id: Annotated[int | None, Query(description="Авто; порожнє — аналіз усіх авто")] = None,
+) -> ai.AnalysisView | None:
+    return await ai.latest(car_id=car_id)
+
+
+# ---------- Фото авто ----------
+
+
+def photo_url(car_id: int, updated_at: datetime | None) -> str | None:
+    """Адреса фото з версією: після заміни фото адреса інша — браузер не покаже старе з кешу."""
+    if updated_at is None:
+        return None
+    return f"/api/cars/{car_id}/photo?v={int(updated_at.timestamp())}"
+
+
+class PhotoOut(BaseModel):
+    photo_url: str
+    width: int
+    height: int
+    size_bytes: int
+
+
+@app.get(
+    "/api/cars/{car_id}/photo",
+    summary="Фото авто (JPEG)",
+    response_class=Response,
+    responses={200: {"content": {"image/jpeg": {}}}, 404: {"description": "Авто чи фото немає"}},
+)
+async def get_car_photo(car_id: Annotated[int, Path(description="Номер авто")]) -> Response:
+    async with db.session_factory() as session:
+        photo = await services.get_car_photo(session, car_id)
+    if photo is None:
+        return JSONResponse(status_code=404, content={"detail": "Фото авто ще немає."})
+    return Response(
+        content=photo.content,
+        media_type=photo.content_type,
+        # Адреса з ?v=… змінюється разом із фото, тож браузер може довго тримати його в кеші.
+        # private — лише браузер цього користувача (фото доступне тільки після входу)
+        headers={"Cache-Control": "private, max-age=31536000"},
+    )
+
+
+@app.put(
+    "/api/cars/{car_id}/photo",
+    response_model=PhotoOut,
+    summary="Завантажити чи замінити фото авто",
+    description=(
+        "multipart/form-data, поле photo: JPEG, PNG або WebP до 15 МБ. Фото стискається до 1600 px "
+        "і зберігається без службових даних (EXIF, геолокація). Одне фото на авто — нове замінює старе."
+    ),
+    responses={404: {"description": "Авто не знайдено"}, 422: {"description": "Це не фото або завелике"}},
+)
+async def upload_car_photo(
+    car_id: Annotated[int, Path(description="Номер авто")],
+    photo: Annotated[UploadFile, File(description="Фото авто")],
+) -> PhotoOut:
+    # Читаємо не більше ліміту + 1 байт: більший файл не тягнемо в пам'ять повністю
+    data = await photo.read(photos.MAX_UPLOAD_BYTES + 1)
+    async with db.session_factory() as session:
+        saved = await services.set_car_photo(session, car_id, data)
+        await session.commit()
+    logger.info("Фото авто car_id=%s збережено (%s КБ)", car_id, saved.size_bytes // 1024)
+    return PhotoOut(
+        photo_url=photo_url(car_id, saved.updated_at),
+        width=saved.width,
+        height=saved.height,
+        size_bytes=saved.size_bytes,
+    )
+
+
+@app.delete(
+    "/api/cars/{car_id}/photo",
+    status_code=204,
+    summary="Видалити фото авто",
+    description="Після видалення знову показується фото моделі з Вікіпедії.",
+    responses={404: {"description": "Авто не знайдено"}},
+)
+async def delete_car_photo(car_id: Annotated[int, Path(description="Номер авто")]) -> Response:
+    async with db.session_factory() as session:
+        await services.delete_car_photo(session, car_id)
+        await session.commit()
+    logger.info("Фото авто car_id=%s видалено", car_id)
     return Response(status_code=204)

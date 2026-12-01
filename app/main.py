@@ -1,6 +1,7 @@
 """Telegram-бот на aiogram 3: облік витрат і продажу авто."""
 
 import asyncio
+import io
 import logging
 import os
 import re
@@ -13,11 +14,11 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BotCommand, CallbackQuery, Message, User as TgUser
+from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message, User as TgUser
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from dotenv import load_dotenv
 
-from app import crud, db, rules, services
+from app import ai, crud, db, photos, rules, services
 from app.crud import CarSummary
 from app.errors import AppError, ConflictError, RateUnavailableError, ValidationError
 from app.models import EXPENSE, INCOME, SALE_CATEGORY, Car, Category, Transaction
@@ -86,12 +87,18 @@ AMOUNT_HELP = (
 )
 
 ADDCAR_HELP = (
-    "🚗 Напишіть марку, модель, рік і за бажанням VIN, наприклад:\n"
+    "🚗 Напишіть марку, модель, рік і за бажанням пробіг (км) та VIN, наприклад:\n"
     "BMW X5 2018\n"
-    "Audi A6 Avant 2019 WAUZZZ4G0KN012345\n\n"
+    "BMW X5 2018 125000\n"
+    "Audi A6 Avant 2019 87000 WAUZZZ4G0KN012345\n\n"
     "Марка — одне слово (якщо з двох — через дефіс: Land-Rover).\n"
+    "Пробіг — числом без пробілів. Пробіг, VIN і фото можна додати й пізніше: "
+    "📋 Мої авто → авто → ✏️ Змінити авто / 📷 Фото авто.\n"
     "Скасувати — /cancel"
 )
+
+# Пробіг у тексті: 125000 або 125000км (до 7 цифр — довше вже схоже на VIN)
+MILEAGE_RE = re.compile(r"^(\d{1,7})\s*(км|km)?$", re.IGNORECASE)
 
 DATE_HELP = "✏️ Напишіть дату у форматі ДД.ММ.РРРР, наприклад 18.11.2026"
 
@@ -174,13 +181,22 @@ def car_title(car: Car) -> str:
     return f"{car.brand} {car.model} {car.year}"
 
 
+def format_km(mileage: int) -> str:
+    return f"{mileage:,} км".replace(",", " ")
+
+
+def car_title_full(car: Car) -> str:
+    """Назва, рік і пробіг поруч: 'BMW X6 2020 · 125 000 км'."""
+    return car_title(car) + (f" · {format_km(car.mileage)}" if car.mileage is not None else "")
+
+
 def category_label(name: str) -> str:
     return f"{CATEGORY_ICONS.get(name, '•')} {name}"
 
 
 def car_card(car: Car, summary: CarSummary) -> str:
     """Картка авто для «Мої авто»."""
-    lines = [f"🚗 {car_title(car)}"]
+    lines = [f"🚗 {car_title_full(car)}"]
     if car.vin:
         lines.append(f"🔖 VIN: {car.vin}")
     if summary.sold:
@@ -198,25 +214,42 @@ def car_card(car: Car, summary: CarSummary) -> str:
 # ---------- Розбір введеного тексту ----------
 
 
-def parse_car(args: str | None) -> tuple[str, str, int, str | None] | str:
-    """Розбирає 'BMW X5 2018 [VIN]'. Повертає дані авто або текст помилки."""
+def parse_mileage(text: str) -> int | None:
+    """'125000' або '125000км' → 125000; інакше None (це не пробіг)."""
+    match = MILEAGE_RE.match(text.strip())
+    return int(match[1]) if match else None
+
+
+def parse_car(args: str | None) -> tuple[str, str, int, str | None, int | None] | str:
+    """Розбирає 'BMW X5 2018 [пробіг] [VIN]'. Повертає (марка, модель, рік, VIN, пробіг) або текст помилки."""
     parts = (args or "").split()
     # Рік — перше чотиризначне число після марки й хоча б одного слова моделі
     year_index = next(
         (i for i, part in enumerate(parts) if i >= 2 and part.isdigit() and len(part) == 4),
         None,
     )
-    if year_index is None or len(parts) > year_index + 2:
+    # Після року — щонайбільше два значення: пробіг і VIN, у будь-якому порядку
+    if year_index is None or len(parts) > year_index + 3:
         return ADDCAR_HELP
 
     brand = parts[0]
     model = " ".join(parts[1:year_index])
     year = int(parts[year_index])
-    vin = parts[year_index + 1] if len(parts) > year_index + 1 else None
+    vin = mileage = None
+    for part in parts[year_index + 1:]:
+        km = parse_mileage(part)
+        if km is not None and mileage is None:
+            mileage = km
+        elif vin is None:
+            vin = part
+        else:
+            return ADDCAR_HELP
     try:
-        return rules.check_car(brand, model, year, vin)
+        brand, model, year, vin = rules.check_car(brand, model, year, vin)
+        mileage = rules.check_mileage(mileage)
     except ValidationError as error:
         return error.message
+    return brand, model, year, vin, mileage
 
 
 def parse_amount(text: str) -> tuple[Decimal, str | None] | str:
@@ -328,7 +361,9 @@ async def cmd_help(message: Message, state: FSMContext) -> None:
         f"4. {BTN_CARS} — витрати, продаж і прибуток по кожному авто.\n"
         f"5. Змінити чи видалити операцію: {BTN_CARS} → авто → «📄 Операції» → операція → "
         "«✏️ Змінити» або «🗑 Видалити».\n"
-        f"6. Змінити чи видалити авто: {BTN_CARS} → авто → «✏️ Змінити авто» або «🗑 Видалити авто».\n\n"
+        f"6. Змінити чи видалити авто: {BTN_CARS} → авто → «✏️ Змінити авто» або «🗑 Видалити авто».\n"
+        f"7. AI-аналіз (Gemini): {BTN_CARS} → авто → «🤖 AI-аналіз» або «🤖 AI-аналіз усіх авто» — "
+        "висновок, основні витрати, ризики й поради.\n\n"
         "Суму можна вводити в гривнях або доларах — друга валюта рахується "
         "за офіційним курсом НБУ на дату операції.\n\n"
         "Скасувати будь-яку дію — /cancel",
@@ -375,12 +410,12 @@ async def save_car(message: Message, text: str, state: FSMContext) -> None:
         await state.set_state(AddCarForm.entering_car)
         await message.answer(parsed if parsed != ADDCAR_HELP else "Не вдалося розібрати.\n\n" + ADDCAR_HELP)
         return
-    brand, model, year, vin = parsed
+    brand, model, year, vin, mileage = parsed
 
     async with db.session_factory() as session:
         user = await get_db_user(session, message.from_user)
         try:
-            car = await services.create_car(session, user.id, brand, model, year, vin)
+            car = await services.create_car(session, user.id, brand, model, year, vin, mileage=mileage)
         except AppError as error:
             await state.set_state(AddCarForm.entering_car)
             await message.answer(f"{error.message} Перевірте дані або /cancel")
@@ -390,9 +425,10 @@ async def save_car(message: Message, text: str, state: FSMContext) -> None:
     await state.clear()
     logger.info("Додано авто car_id=%s від user_id=%s", car.id, message.from_user.id)
     await message.answer(
-        f"✅ Авто додано\n\n🚗 {car_title(car)}"
+        f"✅ Авто додано\n\n🚗 {car_title_full(car)}"
         + (f"\n🔖 VIN: {car.vin}" if car.vin else "")
         + f"\n\nТепер можна записувати витрати: {BTN_EXPENSE}"
+        + f"\nФото авто: {BTN_CARS} → авто → 📷 Фото авто"
     )
 
 
@@ -682,7 +718,10 @@ class CarCb(CallbackData, prefix="car"):
     """Кнопки авто.
 
     action: list — усі авто, show — картка авто, ops — операції (offset — сторінка),
-    edit / field / cancel — зміна авто (value — поле), del / delok — видалення.
+    edit / field / cancel — зміна авто (value — поле), del / delok — видалення,
+    ai / airun — AI-аналіз авто (показати збережений / запустити новий),
+    aiall / aiallrun — AI-аналіз усіх авто користувача,
+    photo / photoset / photodel / photodelok — фото авто (показати, замінити, видалити).
     """
 
     action: str
@@ -743,7 +782,18 @@ def rows(*sizes: int) -> list[int]:
 
 
 async def safe_edit(message: Message, text: str, markup=None) -> None:
-    """Змінює повідомлення з кнопками. Якщо нічого не змінилося, Telegram повертає помилку — пропускаємо її."""
+    """Змінює повідомлення з кнопками. Якщо нічого не змінилося, Telegram повертає помилку — пропускаємо її.
+
+    Повідомлення з фото (фото авто) не можна перетворити на текстове — тоді прибираємо його
+    й надсилаємо текст новим повідомленням.
+    """
+    if message.photo or message.document:
+        try:
+            await message.delete()
+        except TelegramBadRequest:
+            pass  # старе повідомлення (понад 48 год) Telegram видалити не дає — не страшно
+        await message.answer(text, reply_markup=markup)
+        return
     try:
         await message.edit_text(text, reply_markup=markup)
     except TelegramBadRequest as error:
@@ -766,6 +816,7 @@ async def cars_overview(tg_user: TgUser):
     for car, summary in zip(cars, summaries):
         label = f"🚗 {car_title(car)}" + (" · ✅ продано" if summary.sold else "")
         keyboard.button(text=label, callback_data=CarCb(action="show", car_id=car.id))
+    keyboard.button(text="🤖 AI-аналіз усіх авто", callback_data=CarCb(action="aiall"))
     keyboard.adjust(1)
     cards = [car_card(car, summary) for car, summary in zip(cars, summaries)]
     text = (
@@ -788,10 +839,12 @@ async def car_view(tg_user: TgUser, car_id: int):
 
     keyboard = InlineKeyboardBuilder()
     keyboard.button(text=f"📄 Операції ({count})", callback_data=CarCb(action="ops", car_id=car.id))
+    keyboard.button(text="🤖 AI-аналіз", callback_data=CarCb(action="ai", car_id=car.id))
+    keyboard.button(text="📷 Фото авто", callback_data=CarCb(action="photo", car_id=car.id))
     keyboard.button(text="✏️ Змінити авто", callback_data=CarCb(action="edit", car_id=car.id))
     keyboard.button(text="🗑 Видалити авто", callback_data=CarCb(action="del", car_id=car.id))
     keyboard.button(text="⬅️ Усі авто", callback_data=CarCb(action="list"))
-    keyboard.adjust(1, 2, 1)
+    keyboard.adjust(2, 1, 2, 1)
     return car_card(car, summary), keyboard.as_markup()
 
 
@@ -1002,6 +1055,9 @@ class EditCarForm(StatesGroup):
     entering_name = State()
     entering_year = State()
     entering_vin = State()
+    entering_mileage = State()
+    # Бот чекає фото авто
+    waiting_photo = State()
 
 
 def plural_uk(n: int, one: str, few: str, many: str) -> str:
@@ -1017,6 +1073,7 @@ CAR_SAVED_HEADER = {
     "name": "✅ Марку й модель змінено",
     "year": "✅ Рік змінено",
     "vin": "✅ VIN змінено",
+    "mileage": "✅ Пробіг змінено",
 }
 
 
@@ -1033,9 +1090,10 @@ async def car_edit_view(tg_user: TgUser, car_id: int, header: str | None = None)
     keyboard = InlineKeyboardBuilder()
     keyboard.button(text="🏷 Марка й модель", callback_data=CarCb(action="field", car_id=car_id, value="name"))
     keyboard.button(text="📅 Рік", callback_data=CarCb(action="field", car_id=car_id, value="year"))
+    keyboard.button(text="📏 Пробіг", callback_data=CarCb(action="field", car_id=car_id, value="mileage"))
     keyboard.button(text="🔖 VIN", callback_data=CarCb(action="field", car_id=car_id, value="vin"))
     keyboard.button(text="✅ Готово", callback_data=CarCb(action="show", car_id=car_id))
-    keyboard.adjust(1, 2, 1)
+    keyboard.adjust(1, 2, 1, 1)
 
     text = f"{car_card(car, summary)}\n\n✏️ Що змінити в авто?\nВласника авто можна змінити на сайті."
     if header:
@@ -1050,7 +1108,7 @@ async def update_car_fields(tg_user: TgUser, car_id: int, **changes) -> str | No
         car = await crud.get_car(session, car_id, owner_id=user.id)
         if car is None:
             return NOT_FOUND_CAR
-        values = {"brand": car.brand, "model": car.model, "year": car.year, "vin": car.vin}
+        values = {"brand": car.brand, "model": car.model, "year": car.year, "vin": car.vin, "mileage": car.mileage}
         values.update(changes)
         try:
             await services.update_car(session, car_id, owner_id=user.id, **values)
@@ -1098,6 +1156,11 @@ CAR_FIELD_PROMPTS = {
         EditCarForm.entering_vin,
         "🔖 Надішліть VIN — 17 символів: латинські літери (без I, O, Q) і цифри.\n"
         "Щоб прибрати VIN — надішліть «-».",
+    ),
+    "mileage": (
+        EditCarForm.entering_mileage,
+        "📏 Надішліть пробіг у кілометрах, числом без пробілів, наприклад 125000.\n"
+        "Щоб прибрати пробіг — надішліть «-».",
     ),
 }
 
@@ -1159,6 +1222,152 @@ async def car_enter_vin(message: Message, state: FSMContext) -> None:
     await save_car_field(message, state, "vin", vin=None if text == "-" else text)
 
 
+@dp.message(EditCarForm.entering_mileage, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def car_enter_mileage(message: Message, state: FSMContext) -> None:
+    text = message.text.strip()
+    mileage = None if text == "-" else parse_mileage(text)
+    if text != "-" and mileage is None:
+        car_id = (await state.get_data())["car_id"]
+        await message.answer(
+            "Напишіть пробіг числом без пробілів, наприклад 125000", reply_markup=cancel_car_edit_markup(car_id)
+        )
+        return
+    await save_car_field(message, state, "mileage", mileage=mileage)
+
+
+# --- Фото авто ---
+#
+# Одне головне фото на авто, спільне з сайтом. Бот приймає фото (стиснуте Telegram)
+# або файл-картинку; спільна логіка (app/photos.py) зменшує його й прибирає геолокацію.
+
+
+def back_to_car_markup(car_id: int):
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="⬅️ До авто", callback_data=CarCb(action="show", car_id=car_id))
+    return keyboard.as_markup()
+
+
+def photo_actions_markup(car_id: int):
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="🔄 Замінити фото", callback_data=CarCb(action="photoset", car_id=car_id))
+    keyboard.button(text="🗑 Видалити фото", callback_data=CarCb(action="photodel", car_id=car_id))
+    keyboard.button(text="⬅️ До авто", callback_data=CarCb(action="show", car_id=car_id))
+    keyboard.adjust(2, 1)
+    return keyboard.as_markup()
+
+
+async def ask_for_photo(callback: CallbackQuery, state: FSMContext, car_id: int, title: str) -> None:
+    await state.set_state(EditCarForm.waiting_photo)
+    await state.update_data(car_id=car_id)
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="✖ Скасувати", callback_data=CarCb(action="show", car_id=car_id))
+    await safe_edit(
+        callback.message,
+        f"📷 Фото авто · {title}\n\n"
+        "Надішліть одне фото авто (як звичайне фото або файлом). Воно стане головним фото "
+        "і на сайті. Геолокацію й інші службові дані з фото буде прибрано.",
+        keyboard.as_markup(),
+    )
+
+
+@dp.callback_query(CarCb.filter(F.action.in_({"photo", "photoset"})))
+async def car_photo_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
+    """photo — показати фото (немає — попросити надіслати); photoset — замінити."""
+    await state.clear()
+    car_id = callback_data.car_id
+    found = await ai_title(callback.from_user, car_id)
+    if found is None:
+        await callback.answer(NOT_FOUND_CAR, show_alert=True)
+        return
+    user_id, title = found
+
+    photo = None
+    if callback_data.action == "photo":
+        async with db.session_factory() as session:
+            photo = await services.get_car_photo(session, car_id, owner_id=user_id)
+    if photo is None:
+        await ask_for_photo(callback, state, car_id, title)
+        await callback.answer()
+        return
+
+    await callback.message.answer_photo(
+        BufferedInputFile(photo.content, filename=f"car-{car_id}.jpg"),
+        caption=f"📷 {title}",
+        reply_markup=photo_actions_markup(car_id),
+    )
+    await callback.answer()
+
+
+@dp.message(EditCarForm.waiting_photo, F.photo | F.document)
+async def car_photo_received(message: Message, state: FSMContext) -> None:
+    car_id = (await state.get_data())["car_id"]
+    if message.document and not (message.document.mime_type or "").startswith("image/"):
+        await message.answer("Це не картинка. Надішліть фото авто (JPEG, PNG або WebP).")
+        return
+    file = message.photo[-1] if message.photo else message.document  # найбільший розмір фото
+    if (file.file_size or 0) > photos.MAX_UPLOAD_BYTES:
+        await message.answer("Фото завелике: максимум 15 МБ.")
+        return
+
+    buffer = io.BytesIO()
+    await message.bot.download(file, destination=buffer)
+    async with db.session_factory() as session:
+        user = await get_db_user(session, message.from_user)
+        try:
+            saved = await services.set_car_photo(session, car_id, buffer.getvalue(), owner_id=user.id)
+        except AppError as error:
+            await message.answer(f"⚠️ {error.message}")
+            return
+        car = await crud.get_car(session, car_id)
+        await session.commit()
+
+    await state.clear()
+    logger.info("Фото авто car_id=%s збережено з бота (%s КБ)", car_id, saved.size_bytes // 1024)
+    await message.answer_photo(
+        BufferedInputFile(saved.content, filename=f"car-{car_id}.jpg"),
+        caption=f"✅ Фото збережено · {car_title(car)}\nТепер воно показується і на сайті.",
+        reply_markup=back_to_car_markup(car_id),
+    )
+
+
+@dp.message(EditCarForm.waiting_photo, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def car_photo_expected(message: Message, state: FSMContext) -> None:
+    car_id = (await state.get_data())["car_id"]
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="✖ Скасувати", callback_data=CarCb(action="show", car_id=car_id))
+    await message.answer("Надішліть саме фото авто (не текст) або натисніть «Скасувати».", reply_markup=keyboard.as_markup())
+
+
+@dp.callback_query(CarCb.filter(F.action == "photodel"))
+async def car_photo_delete_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
+    await state.clear()
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="🗑 Так, видалити фото", callback_data=CarCb(action="photodelok", car_id=callback_data.car_id))
+    keyboard.button(text="✖ Скасувати", callback_data=CarCb(action="photo", car_id=callback_data.car_id))
+    keyboard.adjust(1)
+    await safe_edit(
+        callback.message,
+        "🗑 Видалити фото авто?\nНа сайті знову показуватиметься загальне фото моделі з Вікіпедії.",
+        keyboard.as_markup(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(CarCb.filter(F.action == "photodelok"))
+async def car_photo_delete_confirmed(callback: CallbackQuery, callback_data: CarCb) -> None:
+    async with db.session_factory() as session:
+        user = await get_db_user(session, callback.from_user)
+        try:
+            await services.delete_car_photo(session, callback_data.car_id, owner_id=user.id)
+        except AppError as error:
+            await callback.answer(error.message, show_alert=True)
+            return
+        await session.commit()
+    logger.info("Фото авто car_id=%s видалено з бота", callback_data.car_id)
+    await safe_edit(callback.message, "✅ Фото авто видалено.", back_to_car_markup(callback_data.car_id))
+    await callback.answer("Видалено")
+
+
 @dp.callback_query(CarCb.filter(F.action == "del"))
 async def car_delete_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
     """Підтвердження видалення авто: показуємо, скільки операцій зникне разом з ним."""
@@ -1217,6 +1426,142 @@ async def car_delete_confirmed(callback: CallbackQuery, callback_data: CarCb) ->
     keyboard.button(text="⬅️ Усі авто", callback_data=CarCb(action="list"))
     await safe_edit(callback.message, text, keyboard.as_markup())
     await callback.answer("Видалено")
+
+
+# --- AI-аналіз (Gemini) ---
+#
+# Та сама спільна логіка, що й у web-адмінці (app/ai.py): цифри рахує backend у SQL,
+# Gemini лише пояснює їх, відповідь перевіряється й зберігається. Аналіз авто спільний
+# для бота й сайту; «усі авто» в боті — лише авто цього користувача.
+
+RISK_ICON = {"high": "🔴 Високий", "medium": "🟡 Середній", "low": "🟢 Низький"}
+TELEGRAM_LIMIT = 4000  # Telegram приймає до 4096 символів у повідомленні
+
+
+def ai_money(m: ai.Money) -> str:
+    return f"{format_money(Decimal(str(m.uah)))} грн (${format_money(Decimal(str(m.usd)))})"
+
+
+def ai_text(a: ai.AnalysisView, title: str) -> str:
+    """Аналіз для повідомлення бота: висновок, факти з бази, категорії, ризики, поради."""
+    f = a.facts
+    lines = [f"🤖 AI-аналіз · {title}", "", a.summary, ""]
+    if f.break_even:
+        lines.append(f"🎯 Мінімальна ціна продажу, щоб вийти в нуль: {ai_money(f.break_even)}")
+    if f.profit:
+        label = "Прибуток по проданих авто" if f.cars else ("Збиток" if f.profit.uah < 0 else "Прибуток")
+        lines.append(f"{'📉' if f.profit.uah < 0 else '📈'} {label}: {ai_money(f.profit)}")
+    if not f.has_purchase:
+        which = f": {', '.join(f.cars_without_purchase)}" if f.cars_without_purchase else ""
+        lines.append(f"⚠️ Не записано купівлю авто{which} — витрати й беззбитковість занижені.")
+
+    if a.categories:
+        lines += ["", "📊 Основні категорії витрат"]
+        for c in a.categories:
+            amount = f"{format_money(Decimal(str(c.uah)))} грн, {c.share}%"
+            lines.append(f"{category_label(c.name)} — {amount}\n   {c.comment}")
+    if a.risks:
+        lines += ["", "⚠️ Ризики"]
+        lines += [f"{RISK_ICON[r.level]}: {r.title}\n   {r.details}" for r in a.risks]
+    if a.advice:
+        lines += ["", "💡 Поради"]
+        lines += [f"• {v.title}\n   {v.details}" for v in a.advice]
+
+    created = a.created_at.astimezone(rules.KYIV_TZ)
+    lines += ["", f"🕓 Аналіз від {created:%d.%m.%Y %H:%M} · модель {a.model}"]
+    if a.stale:
+        lines.append("❗ Операції змінилися після цього аналізу — натисніть «🔄 Оновити аналіз».")
+
+    text = "\n".join(lines)
+    return text if len(text) <= TELEGRAM_LIMIT else text[: TELEGRAM_LIMIT - 1] + "…"
+
+
+def ai_markup(car_id: int | None, has_analysis: bool):
+    """Кнопки під аналізом: запустити новий і повернутися назад."""
+    keyboard = InlineKeyboardBuilder()
+    run_text = "🔄 Оновити аналіз" if has_analysis else "▶️ Запустити аналіз"
+    if car_id is None:
+        keyboard.button(text=run_text, callback_data=CarCb(action="aiallrun"))
+        keyboard.button(text="⬅️ Усі авто", callback_data=CarCb(action="list"))
+    else:
+        keyboard.button(text=run_text, callback_data=CarCb(action="airun", car_id=car_id))
+        keyboard.button(text="⬅️ До авто", callback_data=CarCb(action="show", car_id=car_id))
+    keyboard.adjust(1)
+    return keyboard.as_markup()
+
+
+async def ai_title(tg_user: TgUser, car_id: int | None) -> tuple[int, str] | None:
+    """id користувача в базі й назва для заголовка. None — авто немає або воно чуже."""
+    async with db.session_factory() as session:
+        user = await get_db_user(session, tg_user)
+        title = "усі ваші авто"
+        if car_id is not None:
+            car = await crud.get_car(session, car_id, owner_id=user.id)
+            if car is None:
+                return None
+            title = car_title(car)
+        await session.commit()
+    return user.id, title
+
+
+@dp.callback_query(CarCb.filter(F.action.in_({"ai", "aiall"})))
+async def ai_show_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
+    """Показати збережений аналіз — без запиту до Gemini."""
+    await state.clear()
+    car_id = callback_data.car_id if callback_data.action == "ai" else None
+    found = await ai_title(callback.from_user, car_id)
+    if found is None:
+        await callback.answer(NOT_FOUND_CAR, show_alert=True)
+        return
+    user_id, title = found
+    try:
+        analysis = await ai.latest(car_id=car_id, owner_id=user_id)
+    except AppError as error:
+        await callback.answer(error.message, show_alert=True)
+        return
+
+    if analysis is None:
+        what = "цього авто" if car_id else "усіх ваших авто"
+        text = (
+            f"🤖 AI-аналіз · {title}\n\n"
+            f"Аналізу {what} ще не було. Gemini підсумує витрати, знайде ризики й дасть поради.\n\n"
+            "Марка, модель, суми й описи операцій надсилаються в Google Gemini; VIN та імена — ні."
+        )
+    else:
+        text = ai_text(analysis, title)
+    await safe_edit(callback.message, text, ai_markup(car_id, analysis is not None))
+    await callback.answer()
+
+
+@dp.callback_query(CarCb.filter(F.action.in_({"airun", "aiallrun"})))
+async def ai_run_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
+    """Новий аналіз: «Аналізую…» → запит до Gemini (до хвилини) → результат."""
+    await state.clear()
+    car_id = callback_data.car_id if callback_data.action == "airun" else None
+    found = await ai_title(callback.from_user, car_id)
+    if found is None:
+        await callback.answer(NOT_FOUND_CAR, show_alert=True)
+        return
+    user_id, title = found
+
+    # Відповідаємо на натискання одразу: інакше кнопка «крутиться», поки працює Gemini
+    await callback.answer("Аналізую…")
+    await safe_edit(callback.message, f"🤖 AI-аналіз · {title}\n\n⏳ Gemini аналізує операції. Це може тривати до хвилини…")
+    try:
+        analysis = await ai.analyze(car_id=car_id, owner_id=user_id)
+    except AppError as error:
+        logger.warning("AI-аналіз у боті не вдався: %s", type(error).__name__)
+        keyboard = InlineKeyboardBuilder()
+        retry = CarCb(action="aiallrun") if car_id is None else CarCb(action="airun", car_id=car_id)
+        back = CarCb(action="list") if car_id is None else CarCb(action="show", car_id=car_id)
+        keyboard.button(text="🔄 Спробувати ще раз", callback_data=retry)
+        keyboard.button(text="⬅️ Назад", callback_data=back)
+        keyboard.adjust(1)
+        await safe_edit(callback.message, f"🤖 AI-аналіз · {title}\n\n⚠️ {error.message}", keyboard.as_markup())
+        return
+
+    logger.info("AI-аналіз у боті id=%s від user_id=%s", analysis.id, callback.from_user.id)
+    await safe_edit(callback.message, ai_text(analysis, title), ai_markup(car_id, True))
 
 
 # --- Операція: перегляд і меню змін ---
