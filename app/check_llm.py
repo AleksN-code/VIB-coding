@@ -16,8 +16,8 @@ from google.genai import errors
 
 load_dotenv()
 
-# gemini-2.5-flash з уроку новим користувачам уже недоступна (404) — Google радить 3.8 Flash
-DEFAULT_MODEL = "gemini-3.8-flash"
+# Та сама основна модель, що й в AI-аналізі (app/ai.py)
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 
 def main() -> int:

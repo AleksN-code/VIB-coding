@@ -1093,6 +1093,16 @@ tbody tr:hover {
   margin: 12px 0 0;
 }
 
+/* «дані не змінилися — показано збережений аналіз» */
+.ai-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  color: var(--cyan);
+  font-size: 14px;
+}
+
 .ai-panel .form-error {
   margin-top: 12px;
 }

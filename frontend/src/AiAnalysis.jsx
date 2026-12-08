@@ -30,6 +30,8 @@ export default function AiAnalysis({ carId = null, title, reloadKey, collapsible
   const [loaded, setLoaded] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState(null);
+  // Пояснення, коли backend повернув збережений аналіз замість нового запиту до AI
+  const [info, setInfo] = useState(null);
   const [expanded, setExpanded] = useState(!collapsible);
 
   // Збережений аналіз; після змін даних (reloadKey) — заново, щоб оновити позначку «дані змінилися»
@@ -51,9 +53,14 @@ export default function AiAnalysis({ carId = null, title, reloadKey, collapsible
     if (running) return; // повторне натискання під час аналізу нічого не робить
     setRunning(true);
     setError(null);
+    setInfo(null);
     try {
-      setAnalysis(await runAnalysis(carId));
+      const result = await runAnalysis(carId);
+      setAnalysis(result);
       setExpanded(true);
+      if (result.reused) {
+        setInfo("Операції не змінилися з останнього аналізу — показано збережений результат, без нового запиту до AI.");
+      }
     } catch (err) {
       // Попередній аналіз лишається на екрані, помилка — над ним
       setError(err.message);
@@ -87,6 +94,13 @@ export default function AiAnalysis({ carId = null, title, reloadKey, collapsible
       {running && (
         <p className="ai-running" role="status">
           Gemini аналізує операції {scopeText}. Це може тривати до хвилини.
+        </p>
+      )}
+
+      {info && (
+        <p className="ai-info" role="status">
+          <Icon name="check" />
+          {info}
         </p>
       )}
 
@@ -174,8 +188,8 @@ export default function AiAnalysis({ carId = null, title, reloadKey, collapsible
           )}
 
           <p className="muted ai-meta">
-            Аналіз від {formatDateTime(analysis.created_at)} · модель {analysis.model} · суми й частки — з бази,
-            текст — від AI
+            Аналіз від {formatDateTime(analysis.created_at)} · модель {analysis.model}
+            {analysis.prompt_version && ` · prompt ${analysis.prompt_version}`} · суми й частки — з бази, текст — від AI
           </p>
           {analysis.stale && (
             <p className="ai-stale">
