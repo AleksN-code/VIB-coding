@@ -1561,7 +1561,11 @@ async def ai_run_button(callback: CallbackQuery, callback_data: CarCb, state: FS
         return
 
     logger.info("AI-аналіз у боті id=%s від user_id=%s", analysis.id, callback.from_user.id)
-    await safe_edit(callback.message, ai_text(analysis, title), ai_markup(car_id, True))
+    text = ai_text(analysis, title)
+    if analysis.reused:
+        # Дані ті самі — backend повернув збережений аналіз, а не робив новий запит до AI
+        text = "ℹ️ Операції не змінилися з останнього аналізу — показано збережений, без нового запиту до AI.\n\n" + text
+    await safe_edit(callback.message, text, ai_markup(car_id, True))
 
 
 # --- Операція: перегляд і меню змін ---
