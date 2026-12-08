@@ -59,7 +59,9 @@ logger = logging.getLogger(__name__)
 # Основна модель розумніша; якщо вона перевантажена чи вичерпано ліміт — пробуємо запасні по черзі.
 # Усі можна змінити в .env (GEMINI_MODEL, GEMINI_FALLBACK_MODELS), не змінюючи код.
 DEFAULT_MODEL = "gemini-3.8-flash"
-DEFAULT_FALLBACK_MODELS = "gemini-3.1-flash-lite,gemini-3.5-flash-lite"
+# Першою — найшвидша запасна: 08.12.2026 gemini-3.5-flash-lite відповіла за 2,3 с,
+# gemini-3.1-flash-lite — за 38,6 с (довше за її ліміт очікування)
+DEFAULT_FALLBACK_MODELS = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
 # Перевантаження Gemini (503) зазвичай коротке: якщо не відповіла жодна модель —
 # через паузу проходимо ланцюг ще раз. Разом — не довше TOTAL_TIMEOUT_S.
 ROUNDS = 2

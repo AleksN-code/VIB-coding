@@ -484,7 +484,7 @@ React / Telegram → FastAPI / бот → Neon → Gemini API → structured JSO
 | | Модель | Змінна в `.env` |
 |---|---|---|
 | основна | `gemini-3.8-flash` | `GEMINI_MODEL` |
-| запасні по черзі | `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite` | `GEMINI_FALLBACK_MODELS` (через кому) |
+| запасні по черзі | `gemini-3.5-flash-lite` (найшвидша), `gemini-3.1-flash-lite` | `GEMINI_FALLBACK_MODELS` (через кому) |
 
 Якщо модель перевантажена (`503`, `504`) чи вичерпано її ліміт (`429`) — backend пробує наступну; якщо не відповіла жодна — через 3 с ще один круг. Разом не довше хвилини. Якою моделлю зроблено аналіз, видно під ним.
 
