@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import AiChat, { hasSavedChat } from "./AiChat.jsx";
 import { fetchAnalysis, runAnalysis } from "./api.js";
 import { formatUah, formatUsd } from "./format.js";
 import { CATEGORY_ICON, Icon } from "./icons.jsx";
@@ -8,6 +9,7 @@ import { CATEGORY_ICON, Icon } from "./icons.jsx";
 // React -> FastAPI -> Neon -> Gemini -> structured JSON -> ці картки.
 // Під час відкриття сторінки читаємо лише збережений аналіз (GET, без Gemini).
 // Новий аналіз запускає тільки кнопка; поки він виконується, кнопка заблокована.
+// Кнопка «Чат» відкриває під аналізом AI-чат про ці ж авто (AiChat.jsx).
 
 const RISK_LEVEL = {
   high: { label: "Високий", className: "risk-high" },
@@ -25,7 +27,7 @@ const formatDateTime = (iso) =>
     minute: "2-digit",
   });
 
-export default function AiAnalysis({ carId = null, title, reloadKey, collapsible = false }) {
+export default function AiAnalysis({ carId = null, title, chatTitle, reloadKey, collapsible = false }) {
   const [analysis, setAnalysis] = useState(null);
   const [loaded, setLoaded] = useState(false);
   const [running, setRunning] = useState(false);
@@ -33,6 +35,14 @@ export default function AiAnalysis({ carId = null, title, reloadKey, collapsible
   // Пояснення, коли backend повернув збережений аналіз замість нового запиту до AI
   const [info, setInfo] = useState(null);
   const [expanded, setExpanded] = useState(!collapsible);
+  // Чат під аналізом: одразу відкритий, якщо в цій вкладці вже йде розмова про ці авто
+  const [chatOpen, setChatOpen] = useState(() => hasSavedChat(carId));
+  const [chatFocus, setChatFocus] = useState(false);
+
+  function toggleChat() {
+    setChatFocus(!chatOpen); // відкрили кнопкою — курсор одразу в поле питання
+    setChatOpen((open) => !open);
+  }
 
   // Збережений аналіз; після змін даних (reloadKey) — заново, щоб оновити позначку «дані змінилися»
   const loadSaved = useCallback(async () => {
@@ -84,6 +94,15 @@ export default function AiAnalysis({ carId = null, title, reloadKey, collapsible
               {expanded ? "Згорнути" : "Детальніше"}
             </button>
           )}
+          <button
+            type="button"
+            className={`button button-small ${chatOpen ? "is-active" : ""}`}
+            onClick={toggleChat}
+            aria-expanded={chatOpen}
+          >
+            <Icon name="chat" />
+            {chatOpen ? "Сховати чат" : "Чат"}
+          </button>
           <button type="button" className="button button-primary button-small" onClick={run} disabled={running}>
             <Icon name="sparkles" className={running ? "spin" : ""} />
             {running ? "Аналізую…" : analysis ? "Оновити аналіз" : "Запустити AI-аналіз"}
@@ -199,6 +218,8 @@ export default function AiAnalysis({ carId = null, title, reloadKey, collapsible
           )}
         </div>
       )}
+
+      {chatOpen && <AiChat carId={carId} title={chatTitle} autoFocus={chatFocus} />}
     </section>
   );
 }

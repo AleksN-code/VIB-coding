@@ -91,6 +91,12 @@ export const fetchAnalysis = (carId) => request("GET", `/api/ai/analysis${carQue
 export const runAnalysis = (carId) =>
   request("POST", "/api/ai/analyze-transactions", carId == null ? {} : { car_id: carId });
 
+// ---- AI-чат з пам'яттю (LangGraph на backend) ----
+// Перше повідомлення — без threadId: backend створить розмову й поверне thread_id.
+// Відповідь: { answer, thread_id, new_thread, model }
+export const sendChatMessage = ({ message, threadId = null, carId = null }) =>
+  request("POST", "/api/ai/chat", { message, thread_id: threadId, car_id: carId });
+
 // data: { owner_id, brand, model, year, vin }
 export const createCar = (data) => request("POST", "/api/cars", data);
 export const updateCar = (id, data) => request("PUT", `/api/cars/${encodeURIComponent(id)}`, data);
