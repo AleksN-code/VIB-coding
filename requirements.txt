@@ -11,3 +11,6 @@ google-genai==1.75.0
 Pillow==11.0.0
 python-multipart==0.0.20
 tiktoken==0.8.0
+langgraph==1.2.25
+langchain-core==1.9.2
+langchain-google-genai==4.3.7

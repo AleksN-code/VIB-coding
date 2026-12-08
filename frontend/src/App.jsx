@@ -12,6 +12,7 @@ import {
   logout,
 } from "./api.js";
 import AiAnalysis from "./AiAnalysis.jsx";
+import { clearSavedChats } from "./AiChat.jsx";
 import CarForm from "./CarForm.jsx";
 import DeleteCarDialog from "./DeleteCarDialog.jsx";
 import DeleteTransactionDialog from "./DeleteTransactionDialog.jsx";
@@ -126,6 +127,8 @@ export default function App() {
     } catch {
       // навіть якщо backend недоступний — ховаємо дані й показуємо вхід
     }
+    // Розмови з AI-чатом зберігаються у вкладці — після виходу їх не має бути видно
+    clearSavedChats();
     setSummary(null);
     setCars([]);
     setUsers([]);
@@ -213,7 +216,7 @@ export default function App() {
           ) : (
             <>
               {/* AI-аналіз усіх авто — згорнутий до висновку, щоб не відсувати вкладки */}
-              <AiAnalysis title="AI-аналіз усіх авто" reloadKey={reloadKey} collapsible />
+              <AiAnalysis title="AI-аналіз усіх авто" chatTitle="усі авто" reloadKey={reloadKey} collapsible />
               <CarTabs cars={cars} selectedId={selectedCar?.id} onAdd={() => setCarDialog({ car: null })} />
               {selectedCar && (
                 <CarView
@@ -661,7 +664,7 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
         />
       </div>
 
-      <AiAnalysis carId={car.id} title={`AI-аналіз · ${car.title}`} reloadKey={reloadKey} />
+      <AiAnalysis carId={car.id} title={`AI-аналіз · ${car.title}`} chatTitle={car.title} reloadKey={reloadKey} />
 
       <div className="panel">
         <div className="panel-head">

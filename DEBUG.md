@@ -381,3 +381,101 @@ WARNING | app.ai | Gemini gemini-3.8-flash відповів помилкою 504
 **Перевірка:** неіснуючі моделі (`GEMINI_MODEL=no-such-model-a`) — помилка про назви за 0,5 с; справжній аналіз після змін — 5,7 с (одне авто) і 11,5 с (усі авто).
 
 **Висновок:** зовнішній AI-сервіс може не відповісти — продукт має це переживати: запасний варіант, повтор, обмеження часу й зрозуміле повідомлення замість «зависання».
+
+## 13. `docker compose build`: «additional privileges requested»
+
+**Коли:** урок 11 (AI-чат), після додавання LangGraph у `requirements.txt` потрібно було перезібрати образ:
+
+```powershell
+docker compose build api bot migrate
+```
+
+```
+#1 [internal] load local bake definitions
+additional privileges requested: pass "--allow=fs.read=Dockerfile" to grant requested privileges
+```
+
+**Причина:** нова версія Docker Compose (v5) збирає образи через `buildx bake`. Bake перевіряє, які файли поза своєю «зоною» читає збирання, і просить явного дозволу. Сама команда `docker compose build` такого параметра не має, а вимикати перевірку змінними середовища — означає вимикати захист.
+
+**Виправлення:** зібрати образ звичайною командою `docker build` і дати йому ті назви, які чекає Compose (`<папка>-<сервіс>`):
+
+```powershell
+docker build -t vib-coding-api:latest -t vib-coding-bot:latest -t vib-coding-migrate:latest .
+docker compose up -d api bot      # Compose бачить новий образ і перестворює контейнери
+```
+
+**Перевірка:** `docker compose logs api` — `Application startup complete.`; у контейнері є нові бібліотеки (`pip show langgraph`).
+
+## 14. Конфлікт версій: `langchain-google-genai` і `google-genai`
+
+**Коли:** підбір бібліотек для AI-чату — пробне встановлення (`pip install --dry-run`) найновіших версій разом з нашим `requirements.txt`:
+
+```
+ERROR: Cannot install google-genai==1.75.0 and langchain-google-genai==4.5.4
+because these package versions have conflicting dependencies.
+```
+
+**Причина:** найновіший `langchain-google-genai` (4.5.4) вимагає `google-genai>=3.3.0`, 4.4.x — `>=2.20.0`, а наш AI-аналіз працює й перевірений на `google-genai 1.75.0`. Перехід на 3.x — це нова «мажорна» версія SDK, яку довелося б заново перевіряти в AI-аналізі.
+
+**Виправлення:** узяти останню сумісну версію — `langchain-google-genai 4.3.7` (`google-genai>=1.65,<3`). Пробне встановлення підтвердило: `google-genai 1.75.0` і `pydantic 2.9.2` лишаються без змін:
+
+```
+langgraph==1.2.25
+langchain-core==1.9.2
+langchain-google-genai==4.3.7
+```
+
+**Висновок:** перед додаванням бібліотеки — `pip install --dry-run -r requirements.txt <нова>`: так видно конфлікти й що саме оновиться, ще до збирання образу.
+
+## 15. Попередження `coroutine 'ClientResponse.json' was never awaited`
+
+**Коли:** AI-чат, у моменти, коли Gemini відповідає помилкою (`503`, `504`). У лозі API чи бота:
+
+```
+WARNING | app.chat | AI-чат: Gemini gemini-3.5-flash-lite відповів помилкою 503
+RuntimeWarning: coroutine 'ClientResponse.json' was never awaited
+RuntimeWarning: Enable tracemalloc to get the object allocation traceback
+```
+
+**Причина:** на помилці моделі `langchain-core` збирає службові подробиці відповіді й викликає `response.json()`. Але `google-genai` ходить у мережу через `aiohttp` (він є в образі, бо потрібен aiogram), а там `json()` — асинхронна функція: її треба «чекати» (`await`), а LangChain цього не робить. Тому Python попереджає, що асинхронну функцію викликали й не дочекалися.
+
+**Наслідки:** жодних. Самі помилки Gemini обробляються як завжди: наступна модель ланцюга, зрозуміле повідомлення користувачу. Ці подробиці потрібні лише для трасування LangSmith, а воно вимкнене.
+
+**Рішення:** нічого не змінювати й не ховати попередження — це вада бібліотеки, а не нашого коду. Якщо в майбутніх версіях `langchain-core` її виправлять, попередження зникне саме.
+
+## 16. AI-чат: модель «викликала» tool, коли tools уже вимкнено
+
+**Коли:** перевірка ліміту звернень до tools (3 за одну відповідь). Щоб модель відповіла з тим, що вже має, її викликали без опису tools. Але в лозі після цього — знову виклик tool:
+
+```
+INFO | app.chat | AI-чат Gemini gemini-3.5-flash-lite: токени — запит 2246, відповідь 12, роздуми 0
+INFO | app.chat_tools | AI-чат tool get_category_totals {} thread=… — ok за 242 мс
+```
+
+**Причина:** в історії розмови вже були виклики tools. Gemini «за зразком» з історії повернув ще один, хоч опису tools у запиті не було. LangGraph виконав його, бо так побудовано граф.
+
+**Виправлення:** опис tools не прибирати, а передавати з режимом `tool_choice="none"` (у Gemini — `function_calling_config: NONE`): модель бачить tools, але викликати не може, лише відповісти (`app/chat.py`, `_llm`).
+
+**Перевірка:** та сама розмова з вичерпаним лімітом — відповідь з пам'яті, `tools: —` у лозі.
+
+**Висновок:** «не дати інструмент» і «заборонити його викликати» — різні речі. Обмеження краще задавати явно, засобами API моделі.
+
+## 17. Git Bash: збірка frontend опинилась у папці `frontend/C:`
+
+**Коли:** перевірка, що React-код збирається без помилок, у контейнері `frontend` з Git Bash:
+
+```bash
+docker compose exec -T frontend npx vite build --outDir /tmp/dist-check
+```
+
+Vite написав: `C:/Users/…/AppData/Local/Temp/dist-check/index.html`, а в проєкті з'явилась папка `frontend/C:` з файлами збірки.
+
+**Причина:** Git Bash автоматично перетворює шляхи, схожі на Linux-шляхи (`/tmp/...`), на шляхи Windows (`C:/Users/…/Temp/...`) у параметрах програм — навіть для `docker`. У Linux-контейнері `C:/Users/…` — не повний, а відносний шлях, тож збірка лягла в `/app/C:/…`. А `/app` — це примонтована папка `frontend` з ПК.
+
+**Виправлення:** папку прибрано (там була лише збірка). Для команд `docker` з Linux-шляхами в Git Bash — вимикати перетворення:
+
+```bash
+MSYS_NO_PATHCONV=1 docker compose exec -T frontend npx vite build --outDir /tmp/dist-check
+```
+
+У PowerShell такого перетворення немає.

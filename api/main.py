@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import auth
 from api.car_images import find_car_image
-from app import ai, db, photos, services
+from app import ai, chat, db, photos, services
 from app.errors import (
     AiBadResponseError,
     AiBusyError,
@@ -43,6 +43,7 @@ from app.errors import (
     AppError,
     ConflictError,
     NotFoundError,
+    RateLimitError,
     RateUnavailableError,
     ValidationError,
 )
@@ -94,7 +95,8 @@ ERROR_STATUS = {
     AiUnavailableError: 503,  # Gemini не налаштовано, перевантажений чи не відповів
     AiQuotaError: 429,  # вичерпано безкоштовний ліміт Gemini
     AiBadResponseError: 502,  # відповідь моделі не пройшла перевірку
-    AiBusyError: 409,  # аналіз цих даних уже виконується
+    AiBusyError: 409,  # аналіз цих даних уже виконується / AI-чат ще відповідає
+    RateLimitError: 429,  # забагато повідомлень в AI-чат за хвилину
 }
 
 # Якщо дані не пройшли навіть перевірку формату (не число, не та дата, поле відсутнє)
@@ -117,6 +119,8 @@ FIELD_ERRORS = {
     "limit": "limit — ціле число від 1 до 500.",
     "offset": "offset — ціле число від 0.",
     "password": "Введіть пароль.",
+    "message": f"Напишіть повідомлення — до {chat.MAX_MESSAGE_CHARS} символів.",
+    "thread_id": "thread_id — текст до 64 символів (його повертає попередня відповідь чату).",
 }
 
 
@@ -800,6 +804,42 @@ async def latest_analysis(
     car_id: Annotated[int | None, Query(description="Авто; порожнє — аналіз усіх авто")] = None,
 ) -> ai.AnalysisView | None:
     return await ai.latest(car_id=car_id)
+
+
+# ---------- AI-чат з пам'яттю (LangGraph + Gemini + read-only tools) ----------
+
+
+class ChatIn(BaseModel):
+    message: str = Field(min_length=1, max_length=chat.MAX_MESSAGE_CHARS, description="Питання користувача")
+    thread_id: str | None = Field(
+        default=None, max_length=64, description="Розмова з попередньої відповіді; порожнє — нова розмова"
+    )
+    car_id: int | None = Field(default=None, description="Чат про одне авто; порожнє — про всі авто")
+
+
+@app.post(
+    "/api/ai/chat",
+    response_model=chat.ChatReply,
+    summary="Повідомлення в AI-чат",
+    description=(
+        "LangGraph: Gemini відповідає, за потреби викликаючи tools, які лише читають з Neon "
+        "(список авто, підсумок за період, витрати за категоріями, найбільші витрати). "
+        "Перше повідомлення — без thread_id: backend створить розмову й поверне thread_id; "
+        "з ним наступні повідомлення продовжують розмову (пам'ять — в оперативній пам'яті API, "
+        "після перезапуску починається нова розмова: new_thread = true). "
+        "Поки AI відповідає, наступне повідомлення в цей чат — 409; більше 10 повідомлень за хвилину — 429."
+    ),
+    responses={
+        404: {"description": "Авто не знайдено"},
+        409: {"description": "AI ще відповідає на попереднє повідомлення"},
+        422: {"description": "Порожнє чи задовге повідомлення"},
+        429: {"description": "Забагато повідомлень за хвилину або вичерпано ліміт Gemini"},
+        502: {"description": "Gemini не зміг обробити розмову"},
+        503: {"description": "Gemini не налаштовано, перевантажений чи не відповів"},
+    },
+)
+async def ai_chat(body: ChatIn) -> chat.ChatReply:
+    return await chat.ask(body.message, body.thread_id, car_id=body.car_id, client="web")
 
 
 # ---------- Фото авто ----------
