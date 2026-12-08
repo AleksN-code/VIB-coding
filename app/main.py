@@ -18,7 +18,7 @@ from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message,
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from dotenv import load_dotenv
 
-from app import ai, crud, db, photos, rules, services
+from app import ai, chat, crud, db, photos, rules, services
 from app.crud import CarSummary
 from app.errors import AppError, ConflictError, RateUnavailableError, ValidationError
 from app.models import EXPENSE, INCOME, SALE_CATEGORY, Car, Category, Transaction
@@ -363,7 +363,10 @@ async def cmd_help(message: Message, state: FSMContext) -> None:
         "«✏️ Змінити» або «🗑 Видалити».\n"
         f"6. Змінити чи видалити авто: {BTN_CARS} → авто → «✏️ Змінити авто» або «🗑 Видалити авто».\n"
         f"7. AI-аналіз (Gemini): {BTN_CARS} → авто → «🤖 AI-аналіз» або «🤖 AI-аналіз усіх авто» — "
-        "висновок, основні витрати, ризики й поради.\n\n"
+        "висновок, основні витрати, ризики й поради.\n"
+        "8. Чат з AI: під AI-аналізом — «💬 Чат з AI». Питайте звичайними повідомленнями: "
+        "«Які найбільші витрати?», «А за листопад?». AI пам'ятає попередні питання розмови й "
+        "лише читає дані — змінити чи видалити нічого не може.\n\n"
         "Суму можна вводити в гривнях або доларах — друга валюта рахується "
         "за офіційним курсом НБУ на дату операції.\n\n"
         "Скасувати будь-яку дію — /cancel",
@@ -721,6 +724,7 @@ class CarCb(CallbackData, prefix="car"):
     edit / field / cancel — зміна авто (value — поле), del / delok — видалення,
     ai / airun — AI-аналіз авто (показати збережений / запустити новий),
     aiall / aiallrun — AI-аналіз усіх авто користувача,
+    chat / chatall — чат з AI про авто / про всі авто, chatnew / chatend — нова розмова / завершити чат,
     photo / photoset / photodel / photodelok — фото авто (показати, замінити, видалити).
     """
 
@@ -1477,17 +1481,25 @@ def ai_text(a: ai.AnalysisView, title: str) -> str:
 
 
 def ai_markup(car_id: int | None, has_analysis: bool):
-    """Кнопки під аналізом: запустити новий і повернутися назад."""
+    """Кнопки під аналізом: чат з AI (зліва) і новий аналіз, нижче — назад."""
     keyboard = InlineKeyboardBuilder()
     run_text = "🔄 Оновити аналіз" if has_analysis else "▶️ Запустити аналіз"
     if car_id is None:
+        keyboard.button(text="💬 Чат з AI", callback_data=CarCb(action="chatall"))
         keyboard.button(text=run_text, callback_data=CarCb(action="aiallrun"))
         keyboard.button(text="⬅️ Усі авто", callback_data=CarCb(action="list"))
     else:
+        keyboard.button(text="💬 Чат з AI", callback_data=CarCb(action="chat", car_id=car_id))
         keyboard.button(text=run_text, callback_data=CarCb(action="airun", car_id=car_id))
         keyboard.button(text="⬅️ До авто", callback_data=CarCb(action="show", car_id=car_id))
-    keyboard.adjust(1)
+    keyboard.adjust(2, 1)
     return keyboard.as_markup()
+
+
+async def leave_form(state: FSMContext) -> None:
+    """Скасувати незавершену форму. Чат з AI лишається: він відкривається якраз під аналізом."""
+    if await state.get_state() != ChatForm.chatting.state:
+        await state.clear()
 
 
 async def ai_title(tg_user: TgUser, car_id: int | None) -> tuple[int, str] | None:
@@ -1507,7 +1519,7 @@ async def ai_title(tg_user: TgUser, car_id: int | None) -> tuple[int, str] | Non
 @dp.callback_query(CarCb.filter(F.action.in_({"ai", "aiall"})))
 async def ai_show_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
     """Показати збережений аналіз — без запиту до Gemini."""
-    await state.clear()
+    await leave_form(state)
     car_id = callback_data.car_id if callback_data.action == "ai" else None
     found = await ai_title(callback.from_user, car_id)
     if found is None:
@@ -1536,7 +1548,7 @@ async def ai_show_button(callback: CallbackQuery, callback_data: CarCb, state: F
 @dp.callback_query(CarCb.filter(F.action.in_({"airun", "aiallrun"})))
 async def ai_run_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
     """Новий аналіз: «Аналізую…» → запит до Gemini (до хвилини) → результат."""
-    await state.clear()
+    await leave_form(state)
     car_id = callback_data.car_id if callback_data.action == "airun" else None
     found = await ai_title(callback.from_user, car_id)
     if found is None:
@@ -1566,6 +1578,134 @@ async def ai_run_button(callback: CallbackQuery, callback_data: CarCb, state: FS
         # Дані ті самі — backend повернув збережений аналіз, а не робив новий запит до AI
         text = "ℹ️ Операції не змінилися з останнього аналізу — показано збережений, без нового запиту до AI.\n\n" + text
     await safe_edit(callback.message, text, ai_markup(car_id, True))
+
+
+# --- Чат з AI (Gemini + LangGraph) ---
+#
+# Та сама спільна логіка, що й на сайті (app/chat.py): пам'ять розмови за thread_id, tools лише
+# читають. У боті — лише авто цього користувача. Поки чат відкритий, кожне текстове повідомлення —
+# питання до AI; кнопки меню й команди працюють як завжди (і закривають чат).
+
+
+class ChatForm(StatesGroup):
+    """Розмова з AI. У даних стану: chat_thread (thread_id), chat_car_id, chat_title."""
+
+    chatting = State()
+
+
+CHAT_EXAMPLES = {
+    "car": "• Які найбільші витрати?\n• Скільки витрачено за категоріями?\n• Які є ризики?",
+    "all": "• Проаналізуй витрати за цей місяць\n• Яке авто обійшлося найдорожче?\n• А тепер покажи тільки ризики",
+}
+CHAT_CLOSED = "Чат уже завершено. Відкрийте його знову під AI-аналізом — «💬 Чат з AI»."
+
+
+def chat_markup():
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="🆕 Нова розмова", callback_data=CarCb(action="chatnew"))
+    keyboard.button(text="✖️ Завершити чат", callback_data=CarCb(action="chatend"))
+    keyboard.adjust(2)
+    return keyboard.as_markup()
+
+
+async def db_user_id(tg_user: TgUser) -> int:
+    async with db.session_factory() as session:
+        user = await get_db_user(session, tg_user)
+        await session.commit()
+    return user.id
+
+
+@dp.callback_query(CarCb.filter(F.action.in_({"chat", "chatall"})))
+async def chat_start_button(callback: CallbackQuery, callback_data: CarCb, state: FSMContext) -> None:
+    """Відкрити чат під аналізом — окремим повідомленням з підказками."""
+    car_id = callback_data.car_id if callback_data.action == "chat" else None
+    found = await ai_title(callback.from_user, car_id)
+    if found is None:
+        await callback.answer(NOT_FOUND_CAR, show_alert=True)
+        return
+    user_id, title = found
+    if await state.get_state() == ChatForm.chatting.state:
+        # Попередня розмова більше не потрібна — звільняємо пам'ять
+        await chat.forget((await state.get_data()).get("chat_thread"), owner_id=user_id)
+    await state.set_state(ChatForm.chatting)
+    await state.set_data({"chat_car_id": car_id, "chat_title": title, "chat_thread": None})
+    await callback.message.answer(
+        f"💬 Чат з AI · {title}\n\n"
+        f"Пишіть питання звичайним повідомленням, наприклад:\n{CHAT_EXAMPLES['all' if car_id is None else 'car']}\n\n"
+        "Я пам'ятаю попередні питання цієї розмови. Лише читаю дані — змінити чи видалити нічого не можу. "
+        "Назви авто, суми, категорії й описи операцій надсилаються в Google Gemini; VIN та імена — ні.",
+        reply_markup=chat_markup(),
+    )
+    await callback.answer()
+
+
+@dp.message(ChatForm.chatting, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def chat_message(message: Message, state: FSMContext) -> None:
+    """Питання до AI: «⏳ Думаю…» → відповідь (зазвичай кілька секунд, у гірших випадках до хвилини)."""
+    data = await state.get_data()
+    user_id = await db_user_id(message.from_user)
+    pending = await message.answer("⏳ Думаю…")
+    try:
+        reply = await chat.ask(
+            message.text,
+            data.get("chat_thread"),
+            car_id=data.get("chat_car_id"),
+            owner_id=user_id,
+            client=f"tg:{message.from_user.id}",
+        )
+    except AppError as error:
+        await safe_edit(pending, f"⚠️ {error.message}", chat_markup())
+        return
+    except Exception:
+        logger.exception("AI-чат у боті: несподівана помилка")
+        await safe_edit(pending, "⚠️ Не вдалося отримати відповідь. Спробуйте ще раз.", chat_markup())
+        return
+
+    # Поки AI відповідав, чат могли закрити чи почати нову розмову — тоді thread_id не зберігаємо
+    now = await state.get_data()
+    still_same = await state.get_state() == ChatForm.chatting.state and all(
+        now.get(key) == data.get(key) for key in ("chat_thread", "chat_car_id")
+    )
+    if still_same:
+        await state.update_data(chat_thread=reply.thread_id)
+    text = reply.answer
+    if reply.new_thread and data.get("chat_thread"):
+        text = "ℹ️ Попередню розмову забуто (бот перезапускався) — почали нову.\n\n" + text
+    await safe_edit(pending, text, chat_markup())
+
+
+@dp.message(ChatForm.chatting, ~F.text)
+async def chat_not_text(message: Message) -> None:
+    await message.answer("💬 Напишіть питання текстом. Завершити чат — «✖️ Завершити чат» або /cancel.")
+
+
+@dp.callback_query(CarCb.filter(F.action == "chatnew"))
+async def chat_new_button(callback: CallbackQuery, state: FSMContext) -> None:
+    if await state.get_state() != ChatForm.chatting.state:
+        await callback.answer(CHAT_CLOSED, show_alert=True)
+        return
+    data = await state.get_data()
+    await chat.forget(data.get("chat_thread"), owner_id=await db_user_id(callback.from_user))
+    await state.update_data(chat_thread=None)
+    await callback.message.answer(
+        f"🆕 Нова розмова · {data.get('chat_title')}\n\nПопередні питання я вже не пам'ятаю — пишіть нове питання.",
+        reply_markup=chat_markup(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(CarCb.filter(F.action == "chatend"))
+async def chat_end_button(callback: CallbackQuery, state: FSMContext) -> None:
+    if await state.get_state() == ChatForm.chatting.state:
+        data = await state.get_data()
+        await chat.forget(data.get("chat_thread"), owner_id=await db_user_id(callback.from_user))
+        await state.clear()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass  # кнопки вже прибрано або повідомлення застаре — не страшно
+    await callback.message.answer("✖️ Чат з AI завершено. Відкрити знову — під AI-аналізом, «💬 Чат з AI».")
+    await callback.answer()
 
 
 # --- Операція: перегляд і меню змін ---
@@ -1825,7 +1965,11 @@ async def outdated_button(callback: CallbackQuery) -> None:
 @dp.message()
 async def unknown_message(message: Message) -> None:
     """Усе, що не підійшло жодному обробнику вище: бот не мовчить, а підказує."""
-    await message.answer(f"🤔 Не зрозумів повідомлення.\n\n{COMMANDS_TEXT}", reply_markup=main_menu())
+    await message.answer(
+        f"🤔 Не зрозумів повідомлення.\n\n{COMMANDS_TEXT}\n\n"
+        f"Питання до AI — у чаті: {BTN_CARS} → 🤖 AI-аналіз → «💬 Чат з AI».",
+        reply_markup=main_menu(),
+    )
 
 
 async def main() -> None:
