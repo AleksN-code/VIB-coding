@@ -56,11 +56,17 @@ async function request(method, path, body) {
   return response.json();
 }
 
-// ---- Вхід в адмінку ----
+// ---- Вхід ----
 // Сесію backend зберігає в cookie з HttpOnly: JavaScript її не бачить і не зберігає пароль —
 // браузер сам додає cookie до кожного запиту на /api.
 export const login = (password) => request("POST", "/api/login", { password });
 export const logout = () => request("POST", "/api/logout");
+// Вхід через Telegram: { link, code, expires_in } → відкрити link, у боті «Підтвердити вхід»
+export const startTelegramLogin = () => request("POST", "/api/login/telegram");
+// { status: pending | confirmed | rejected | expired | used | unknown, detail }
+export const checkTelegramLogin = () => request("GET", "/api/login/telegram");
+// Хто увійшов: { user_id, name, is_admin, via }
+export const fetchMe = () => request("GET", "/api/me");
 
 // ---- Читання ----
 export const fetchSummary = () => request("GET", "/api/summary");

@@ -7,9 +7,11 @@
     React-форма → цей API → перевірка (app/rules.py, app/services.py) → SQLAlchemy → Neon
 Ту саму перевірку й логіку використовує Telegram-бот.
 
-Доступ — лише після входу паролем ADMIN_PASSWORD (api/auth.py): без сесії кожен /api/...
-(крім /api/health, /api/login, /api/logout) відповідає 401. Це базовий навчальний захист,
-тому API однаково доступний лише на цьому ПК (127.0.0.1).
+Доступ — лише після входу (api/auth.py): через Telegram-бота (кожен користувач) або паролем
+ADMIN_PASSWORD (запасний вхід адміністратора). Без сесії кожен /api/... (крім PUBLIC_PATHS)
+відповідає 401. Користувач бачить і змінює лише свої дані (owner_id у спільній логіці — як у боті),
+адміністратор (ADMIN_TELEGRAM_IDS або пароль) — усе. Чуже авто чи операція — 404, як неіснуючі.
+API доступний лише на цьому ПК (127.0.0.1).
 
 Документація й перевірка в браузері: http://localhost:8000/docs
 """
@@ -17,13 +19,15 @@
 import asyncio
 import logging
 import os
+import time
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Path, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Path, Query, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -34,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import auth
 from api.car_images import find_car_image
-from app import ai, ai_actions, chat, db, photos, services
+from app import ai, ai_actions, chat, db, photos, services, telegram_webhook, web_login
 from app.errors import (
     AiBadResponseError,
     AiBusyError,
@@ -51,6 +55,11 @@ from app.models import EXPENSE, INCOME, Car, CarPhoto, Category, Transaction, Us
 
 load_dotenv()
 
+# APP_ENV=production — сайт працює в інтернеті через HTTPS (Render):
+# cookie лише через HTTPS, адреса відвідувача — із заголовків проксі, без /docs.
+# Локально змінна не задана — усе як раніше.
+PRODUCTION = os.getenv("APP_ENV", "").strip().lower() == "production"
+
 # Записи API (хто що створив, змінив, видалив) — у логи контейнера: docker compose logs api
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 logger = logging.getLogger("api")
@@ -61,15 +70,20 @@ Money = Annotated[Decimal, PlainSerializer(float, return_type=float, when_used="
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app: FastAPI):
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         raise RuntimeError("Не задано DATABASE_URL. Додайте його у файл .env (див. .env.example).")
     db.setup_engine(database_url)
     await db.check_db()
-    # Пароль адмінки — лише з .env; якщо його немає, вхід закрито для всіх
-    auth.configure(os.getenv("ADMIN_PASSWORD"))
+    # Пароль і адміністратори — лише з .env; без пароля вхід закрито для всіх
+    auth.configure(os.getenv("ADMIN_PASSWORD"), os.getenv("ADMIN_TELEGRAM_IDS"))
+    # На хостингу бот працює в цьому ж процесі: Telegram надсилає оновлення на сайт (webhook).
+    # Локально бот — окремий контейнер (polling), тут нічого не вмикаємо.
+    app.state.telegram = await telegram_webhook.start() if PRODUCTION else None
     yield
+    if app.state.telegram is not None:
+        await app.state.telegram.close()
     await db.close_db()
 
 
@@ -81,6 +95,10 @@ app = FastAPI(
     ),
     version="0.2.0",
     lifespan=lifespan,
+    # Опис API (/docs) — лише локально: в інтернеті він не потрібен і підказує, що атакувати
+    docs_url=None if PRODUCTION else "/docs",
+    redoc_url=None if PRODUCTION else "/redoc",
+    openapi_url=None if PRODUCTION else "/openapi.json",
 )
 
 
@@ -124,23 +142,36 @@ FIELD_ERRORS = {
 }
 
 
-# ---------- Захист: без входу — лише /api/health ----------
+# ---------- Захист: без входу — лише вхід і /api/health ----------
 
 # Адреси, доступні без входу. Усі інші /api/... — тільки з дійсною сесією,
 # тож нові endpoint-и захищені автоматично, навіть якщо про це забути.
-PUBLIC_PATHS = {"/api/health", "/api/login", "/api/logout"}
+# Webhook Telegram — теж без сесії: його захищає секретний заголовок (перевірка в самому endpoint).
+PUBLIC_PATHS = {"/api/health", "/api/login", "/api/logout", "/api/login/telegram", telegram_webhook.WEBHOOK_PATH}
 
 
 @app.middleware("http")
-async def require_admin_session(request: Request, call_next):
+async def require_session(request: Request, call_next):
     path = request.url.path
-    if (
-        path.startswith("/api/")
-        and path not in PUBLIC_PATHS
-        and not auth.session_valid(request.cookies.get(auth.COOKIE_NAME))
-    ):
-        return JSONResponse(status_code=401, content={"detail": "Потрібно увійти в адмінку."})
+    session = auth.read_session(request.cookies.get(auth.COOKIE_NAME))
+    if path.startswith("/api/") and path not in PUBLIC_PATHS and session is None:
+        return JSONResponse(status_code=401, content={"detail": "Потрібно увійти на сайт."})
+    request.state.session = session
     return await call_next(request)
+
+
+def current_session(request: Request) -> auth.Session:
+    """Хто увійшов — для кожного захищеного endpoint (middleware вже перевірив сесію)."""
+    return request.state.session
+
+
+# Параметр endpoint-а: viewer.owner_id — межі даних (None — адміністратор, усе; число — лише свої)
+Viewer = Annotated[auth.Session, Depends(current_session)]
+
+
+def chat_client(viewer: auth.Session) -> str:
+    """Хто пише в AI-чат — для ліміту повідомлень за хвилину (кожен користувач — свій)."""
+    return "web" if viewer.via_password else f"web:{viewer.user_id}"
 
 
 @app.exception_handler(AppError)
@@ -242,7 +273,10 @@ class UserOut(BaseModel):
 class CarIn(BaseModel):
     """Дані з форми авто — для створення і для зміни."""
 
-    owner_id: int = Field(description="Власник — користувач бота, див. GET /api/users")
+    owner_id: int | None = Field(
+        default=None,
+        description="Власник — користувач бота, див. GET /api/users. Обирає лише адміністратор; користувач — завжди сам",
+    )
     brand: str = Field(description="Марка, до 50 символів", examples=["BMW"])
     model: str = Field(description="Модель, до 50 символів", examples=["X5"])
     year: int = Field(description="Рік випуску", examples=[2018])
@@ -300,6 +334,22 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
+# include_in_schema=False: службова адреса для Telegram, у описі API її не показуємо
+@app.post(telegram_webhook.WEBHOOK_PATH, include_in_schema=False)
+async def telegram_update(request: Request) -> Response:
+    hook: telegram_webhook.WebhookBot | None = request.app.state.telegram
+    if hook is None:  # локально або бот на сервері не увімкнувся
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    if not hook.secret_ok(request.headers.get(telegram_webhook.TELEGRAM_CHECK_HEADER)):
+        logger.warning("Запит на webhook без правильного секрету — відхилено")
+        return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+    try:
+        hook.accept(await request.json())
+    except ValueError:  # не JSON або не схоже на оновлення Telegram
+        return JSONResponse(status_code=400, content={"detail": "Bad Request"})
+    return Response(status_code=200)
+
+
 class LoginIn(BaseModel):
     password: str = Field(description="Пароль адмінки — значення ADMIN_PASSWORD з .env")
 
@@ -327,24 +377,184 @@ async def login(body: LoginIn) -> Response:
         return JSONResponse(status_code=401, content={"detail": "Неправильний пароль."})
 
     response = Response(status_code=204)
+    set_session_cookie(response, auth.new_session())
+    logger.info("Вхід на сайт паролем (адміністратор)")
+    return response
+
+
+def set_session_cookie(response: Response, token: str) -> None:
     response.set_cookie(
         auth.COOKIE_NAME,
-        auth.new_session(),
+        token,
         max_age=auth.SESSION_SECONDS,
         httponly=True,  # JavaScript сторінки cookie не бачить
         samesite="strict",  # інші сайти не можуть надіслати запит з цим cookie
         path="/api",
-        # secure=True — коли адмінка працюватиме через HTTPS (наприклад, на Render)
+        secure=PRODUCTION,  # в інтернеті — лише через HTTPS; локально http://localhost
     )
-    logger.info("Вхід в адмінку")
+
+
+# ---------- Вхід через Telegram-бота (app/web_login.py) ----------
+
+# «Квиток» браузера, який чекає підтвердження в боті: лише цей браузер отримає сесію
+LOGIN_WAIT_COOKIE = "login_wait"
+LOGIN_WAIT_PATH = "/api/login/telegram"
+# Не більше стількох нових запитів на вхід за хвилину з однієї адреси — щоб не засмічувати базу.
+# Ліміт окремий для кожної адреси: хтось один, заповнивши свій, не заблокує вхід іншим.
+LOGIN_STARTS_PER_MINUTE = 10
+# Запасний загальний ліміт: адресу за проксі можна підробити, а кожен запит — рядок у базі.
+# Звичайні люди до нього не доходять; він не дає засмітити базу тисячами запитів.
+LOGIN_STARTS_TOTAL_PER_MINUTE = 120
+_login_starts: dict[str, deque[float]] = {}
+_all_login_starts: deque[float] = deque()
+
+
+def client_address(request: Request) -> str:
+    """Адреса відвідувача — для ліміту спроб входу.
+
+    Локально — адреса з'єднання. На Render між браузером і нами стоять проксі (Cloudflare,
+    балансувальник), тому адреса з'єднання — адреса проксі; справжню вони передають у
+    заголовках: True-Client-IP (Cloudflare) або перша в X-Forwarded-For.
+    """
+    if PRODUCTION:
+        for value in (request.headers.get("true-client-ip"), request.headers.get("x-forwarded-for")):
+            first = (value or "").split(",")[0].strip()
+            if first:
+                return first[:64]
+    return request.client.host if request.client else "unknown"
+
+
+def _within_minute(times: deque[float], now: float) -> deque[float]:
+    while times and now - times[0] > 60:
+        times.popleft()
+    return times
+
+
+def login_start_allowed(address: str) -> bool:
+    now = time.monotonic()
+    # Прибираємо адреси, з яких давно не входили, — щоб словник не ріс без кінця
+    for key in [key for key, times in _login_starts.items() if not times or now - times[-1] > 60]:
+        del _login_starts[key]
+    times = _within_minute(_login_starts.setdefault(address, deque()), now)
+    if len(times) >= LOGIN_STARTS_PER_MINUTE:
+        return False
+    if len(_within_minute(_all_login_starts, now)) >= LOGIN_STARTS_TOTAL_PER_MINUTE:
+        logger.warning("Загальний ліміт спроб входу через Telegram вичерпано — можлива атака")
+        return False
+    times.append(now)
+    _all_login_starts.append(now)
+    return True
+
+
+class TelegramLoginOut(BaseModel):
+    link: str = Field(description="Посилання на бота: відкрити й натиснути «Підтвердити вхід»")
+    code: str = Field(description="Код перевірки — той самий бот покаже в повідомленні")
+    expires_in: int = Field(description="Скільки секунд діє запит")
+
+
+class TelegramLoginStatus(BaseModel):
+    status: Literal["pending", "confirmed", "rejected", "expired", "used", "unknown"]
+    detail: str
+
+
+LOGIN_STATUS_TEXT = {
+    web_login.PENDING: "Чекаю підтвердження в Telegram…",
+    web_login.CONFIRMED: "Вхід підтверджено.",
+    web_login.REJECTED: "Вхід відхилено в Telegram.",
+    web_login.EXPIRED: "Час на підтвердження минув. Спробуйте ще раз.",
+    web_login.USED: "Цей запит на вхід уже використано. Спробуйте ще раз.",
+    web_login.UNKNOWN: "Запиту на вхід не знайдено. Натисніть «Увійти через Telegram» ще раз.",
+}
+
+
+@app.post(
+    "/api/login/telegram",
+    response_model=TelegramLoginOut,
+    summary="Почати вхід через Telegram",
+    description=(
+        "Створює запит на вхід: посилання на бота й код перевірки. Браузер отримує свій секрет "
+        "у cookie (HttpOnly) — лише він отримає сесію, коли вхід підтвердять у боті."
+    ),
+    responses={429: {"description": "Забагато спроб входу"}, 503: {"description": "Вхід не налаштовано"}},
+)
+async def start_telegram_login(request: Request) -> Response:
+    if auth.problem():
+        return JSONResponse(status_code=503, content={"detail": auth.problem()})
+    bot_username = (os.getenv("BOT_USERNAME") or "").strip().lstrip("@")
+    if not bot_username:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Вхід через Telegram не налаштовано: додайте BOT_USERNAME у файл .env і перезапустіть API."},
+        )
+    if not login_start_allowed(client_address(request)):
+        return JSONResponse(status_code=429, content={"detail": "Забагато спроб входу. Зачекайте хвилину."})
+
+    login = await web_login.create()
+    ttl = int(web_login.LOGIN_TTL.total_seconds())
+    response = JSONResponse(
+        content=TelegramLoginOut(
+            link=f"https://t.me/{bot_username}?start={web_login.START_PREFIX}{login.link_token}",
+            code=login.check_code,
+            expires_in=ttl,
+        ).model_dump()
+    )
+    response.set_cookie(
+        LOGIN_WAIT_COOKIE,
+        login.browser_secret,
+        max_age=ttl,
+        httponly=True,
+        samesite="strict",
+        path=LOGIN_WAIT_PATH,
+        secure=PRODUCTION,
+    )
     return response
 
 
-@app.post("/api/logout", status_code=204, summary="Вийти з адмінки")
+@app.get(
+    "/api/login/telegram",
+    response_model=TelegramLoginStatus,
+    summary="Чи підтверджено вхід через Telegram",
+    description="Сайт питає кожні 2 с. confirmed — сесію видано в cookie (один раз).",
+)
+async def telegram_login_status(request: Request) -> Response:
+    status, user = await web_login.take(request.cookies.get(LOGIN_WAIT_COOKIE))
+    response = JSONResponse(content={"status": status, "detail": LOGIN_STATUS_TEXT[status]})
+    if status == web_login.CONFIRMED and user is not None:
+        set_session_cookie(response, auth.new_session(user.id, user.telegram_id))
+        logger.info(
+            "Вхід на сайт через Telegram: user_id=%s%s", user.id, " (адміністратор)" if auth.is_admin_telegram(user.telegram_id) else ""
+        )
+    if status != web_login.PENDING:
+        response.delete_cookie(LOGIN_WAIT_COOKIE, path=LOGIN_WAIT_PATH, httponly=True, samesite="strict")
+    return response
+
+
+@app.post("/api/logout", status_code=204, summary="Вийти з сайту")
 async def logout() -> Response:
     response = Response(status_code=204)
     response.delete_cookie(auth.COOKIE_NAME, path="/api", httponly=True, samesite="strict")
     return response
+
+
+class MeOut(BaseModel):
+    user_id: int | None = Field(description="Номер користувача; null — вхід за паролем")
+    name: str
+    is_admin: bool
+    via: Literal["telegram", "password"]
+
+
+@app.get("/api/me", response_model=MeOut, summary="Хто увійшов", description="Ім'я й роль — для шапки сайту.")
+async def me(viewer: Viewer) -> MeOut:
+    if viewer.via_password:
+        return MeOut(user_id=None, name="Адміністратор", is_admin=True, via="password")
+    async with db.session_factory() as session:
+        user = await session.get(User, viewer.user_id)
+    return MeOut(
+        user_id=viewer.user_id,
+        name=user_name(user) if user else "Користувач",
+        is_admin=viewer.is_admin,
+        via="telegram",
+    )
 
 
 class TypeCounts(BaseModel):
@@ -378,6 +588,7 @@ class TransactionPage(BaseModel):
     ),
 )
 async def list_transactions(
+    viewer: Viewer,
     car_id: Annotated[int | None, Query(description="Лише операції цього авто")] = None,
     type: Annotated[
         Literal["income", "expense"] | None, Query(description="Лише доходи або лише витрати")
@@ -387,6 +598,9 @@ async def list_transactions(
 ) -> TransactionPage:
     # Умови, спільні для сторінки й лічильників
     where = [Transaction.car_id == car_id] if car_id is not None else []
+    if viewer.owner_id is not None:
+        # Користувач — лише свої операції (операції авто завжди належать власнику авто)
+        where.append(Transaction.user_id == viewer.owner_id)
 
     page_stmt = (
         select(Transaction, Category, Car)
@@ -470,7 +684,7 @@ ERROR_RESPONSES = {
     ),
     responses=ERROR_RESPONSES,
 )
-async def create_transaction(body: TransactionIn) -> TransactionOut:
+async def create_transaction(body: TransactionIn, viewer: Viewer) -> TransactionOut:
     async with db.session_factory() as session:
         t = await services.create_transaction(
             session,
@@ -481,6 +695,7 @@ async def create_transaction(body: TransactionIn) -> TransactionOut:
             currency=body.currency,
             description=body.description,
             type_=body.type,
+            owner_id=viewer.owner_id,
         )
         await session.commit()
         result = await saved_transaction_out(session, t)
@@ -499,7 +714,7 @@ async def create_transaction(body: TransactionIn) -> TransactionOut:
     responses=ERROR_RESPONSES,
 )
 async def update_transaction(
-    transaction_id: Annotated[int, Path(description="Номер операції")], body: TransactionIn
+    transaction_id: Annotated[int, Path(description="Номер операції")], body: TransactionIn, viewer: Viewer
 ) -> TransactionOut:
     async with db.session_factory() as session:
         t = await services.update_transaction(
@@ -512,6 +727,7 @@ async def update_transaction(
             currency=body.currency,
             description=body.description,
             type_=body.type,
+            owner_id=viewer.owner_id,
         )
         await session.commit()
         result = await saved_transaction_out(session, t)
@@ -527,10 +743,10 @@ async def update_transaction(
     responses={404: ERROR_RESPONSES[404]},
 )
 async def delete_transaction(
-    transaction_id: Annotated[int, Path(description="Номер операції")],
+    transaction_id: Annotated[int, Path(description="Номер операції")], viewer: Viewer
 ) -> Response:
     async with db.session_factory() as session:
-        await services.delete_transaction(session, transaction_id)
+        await services.delete_transaction(session, transaction_id, owner_id=viewer.owner_id)
         await session.commit()
     logger.info("Видалено операцію id=%s", transaction_id)
     return Response(status_code=204)
@@ -554,7 +770,7 @@ async def list_categories() -> list[CategoryOut]:
     summary="Фінансове зведення",
     description="Доходи, витрати й баланс (доходи − витрати) у гривнях і доларах за всіма операціями.",
 )
-async def summary() -> SummaryOut:
+async def summary(viewer: Viewer) -> SummaryOut:
     stmt = (
         select(
             Category.type,
@@ -565,6 +781,8 @@ async def summary() -> SummaryOut:
         .join(Category, Category.id == Transaction.category_id)
         .group_by(Category.type)
     )
+    if viewer.owner_id is not None:
+        stmt = stmt.where(Transaction.user_id == viewer.owner_id)
     async with db.session_factory() as session:
         rows = (await session.execute(stmt)).all()
 
@@ -593,7 +811,10 @@ async def summary() -> SummaryOut:
         "Операції авто — GET /api/transactions?car_id=<id>."
     ),
 )
-async def list_cars() -> list[CarOut]:
+async def list_cars(viewer: Viewer) -> list[CarOut]:
+    cars_stmt = select(Car, User).join(User, User.id == Car.user_id).order_by(Car.id)
+    if viewer.owner_id is not None:
+        cars_stmt = cars_stmt.where(Car.user_id == viewer.owner_id)
     totals_stmt = (
         select(
             Transaction.car_id,
@@ -608,9 +829,7 @@ async def list_cars() -> list[CarOut]:
         .group_by(Transaction.car_id, Category.type)
     )
     async with db.session_factory() as session:
-        cars_rows = (
-            await session.execute(select(Car, User).join(User, User.id == Car.user_id).order_by(Car.id))
-        ).all()
+        cars_rows = (await session.execute(cars_stmt)).all()
         totals_rows = (await session.execute(totals_stmt)).all()
     cars = [car for car, _ in cars_rows]
     owners = {car.id: user for car, user in cars_rows}
@@ -697,12 +916,24 @@ CAR_ERROR_RESPONSES = {
     "/api/users",
     response_model=list[UserOut],
     summary="Користувачі бота — власники авто",
-    description="Для поля «Власник» у формі авто.",
+    description="Для поля «Власник» у формі авто. Користувач бачить лише себе, адміністратор — усіх.",
 )
-async def list_users() -> list[UserOut]:
+async def list_users(viewer: Viewer) -> list[UserOut]:
+    stmt = select(User).order_by(User.id)
+    if viewer.owner_id is not None:
+        stmt = stmt.where(User.id == viewer.owner_id)
     async with db.session_factory() as session:
-        users = (await session.scalars(select(User).order_by(User.id))).all()
+        users = (await session.scalars(stmt)).all()
     return [UserOut(id=u.id, name=user_name(u)) for u in users]
+
+
+def car_owner(body_owner_id: int | None, viewer: auth.Session) -> int | None:
+    """Власник авто з форми: адміністратор обирає будь-кого, користувач — лише себе."""
+    if viewer.owner_id is None:
+        return body_owner_id
+    if body_owner_id not in (None, viewer.owner_id):
+        raise ValidationError("Обрати іншого власника авто може лише адміністратор.")
+    return viewer.owner_id
 
 
 @app.post(
@@ -713,10 +944,13 @@ async def list_users() -> list[UserOut]:
     description="Власник бачитиме це авто і в Telegram-боті.",
     responses=CAR_ERROR_RESPONSES,
 )
-async def create_car(body: CarIn) -> CarSavedOut:
+async def create_car(body: CarIn, viewer: Viewer) -> CarSavedOut:
+    owner_id = car_owner(body.owner_id, viewer)
+    if owner_id is None:
+        raise ValidationError("Оберіть власника авто.")
     async with db.session_factory() as session:
         car = await services.create_car(
-            session, body.owner_id, body.brand, body.model, body.year, body.vin, mileage=body.mileage
+            session, owner_id, body.brand, body.model, body.year, body.vin, mileage=body.mileage
         )
         await session.commit()
         owner = await session.get(User, car.user_id)
@@ -734,11 +968,13 @@ async def create_car(body: CarIn) -> CarSavedOut:
     ),
     responses=CAR_ERROR_RESPONSES,
 )
-async def update_car(car_id: Annotated[int, Path(description="Номер авто")], body: CarIn) -> CarSavedOut:
+async def update_car(
+    car_id: Annotated[int, Path(description="Номер авто")], body: CarIn, viewer: Viewer
+) -> CarSavedOut:
     async with db.session_factory() as session:
         car = await services.update_car(
             session, car_id, body.brand, body.model, body.year, body.vin,
-            new_owner_id=body.owner_id, mileage=body.mileage,
+            owner_id=viewer.owner_id, new_owner_id=car_owner(body.owner_id, viewer), mileage=body.mileage,
         )
         await session.commit()
         owner = await session.get(User, car.user_id)
@@ -753,9 +989,9 @@ async def update_car(car_id: Annotated[int, Path(description="Номер авт�
     description="Назавжди, разом з усіма операціями авто (витрати й продаж).",
     responses={404: CAR_ERROR_RESPONSES[404]},
 )
-async def delete_car(car_id: Annotated[int, Path(description="Номер авто")]) -> Response:
+async def delete_car(car_id: Annotated[int, Path(description="Номер авто")], viewer: Viewer) -> Response:
     async with db.session_factory() as session:
-        removed = await services.delete_car(session, car_id)
+        removed = await services.delete_car(session, car_id, owner_id=viewer.owner_id)
         await session.commit()
     logger.info("Видалено авто id=%s разом з %s операціями", car_id, removed)
     return Response(status_code=204)
@@ -789,8 +1025,8 @@ AI_ERROR_RESPONSES = {
     ),
     responses=AI_ERROR_RESPONSES,
 )
-async def analyze_transactions(body: AnalyzeIn) -> ai.AnalysisView:
-    return await ai.analyze(car_id=body.car_id)
+async def analyze_transactions(body: AnalyzeIn, viewer: Viewer) -> ai.AnalysisView:
+    return await ai.analyze(car_id=body.car_id, owner_id=viewer.owner_id)
 
 
 @app.get(
@@ -801,9 +1037,10 @@ async def analyze_transactions(body: AnalyzeIn) -> ai.AnalysisView:
     responses={404: {"description": "Авто не знайдено"}},
 )
 async def latest_analysis(
+    viewer: Viewer,
     car_id: Annotated[int | None, Query(description="Авто; порожнє — аналіз усіх авто")] = None,
 ) -> ai.AnalysisView | None:
-    return await ai.latest(car_id=car_id)
+    return await ai.latest(car_id=car_id, owner_id=viewer.owner_id)
 
 
 # ---------- AI-чат з пам'яттю (LangGraph + Gemini + read-only tools) ----------
@@ -838,8 +1075,10 @@ class ChatIn(BaseModel):
         503: {"description": "Gemini не налаштовано, перевантажений чи не відповів"},
     },
 )
-async def ai_chat(body: ChatIn) -> chat.ChatReply:
-    return await chat.ask(body.message, body.thread_id, car_id=body.car_id, client="web")
+async def ai_chat(body: ChatIn, viewer: Viewer) -> chat.ChatReply:
+    return await chat.ask(
+        body.message, body.thread_id, car_id=body.car_id, owner_id=viewer.owner_id, client=chat_client(viewer)
+    )
 
 
 # ---------- Дії AI: AI пропонує → людина підтверджує → backend виконує ----------
@@ -847,7 +1086,7 @@ async def ai_chat(body: ChatIn) -> chat.ChatReply:
 ActionId = Annotated[int, Path(description="Номер запропонованої дії (action_id з відповіді чату)")]
 
 ACTION_ERROR_RESPONSES = {
-    404: {"description": "Пропозицію не знайдено (або вона з бота, а не з адмінки)"},
+    404: {"description": "Пропозицію не знайдено (або вона чужа чи з бота, а не з сайту)"},
     409: {"description": "Дію вже підтверджено, скасовано, вона застаріла чи не виконалась"},
 }
 
@@ -864,8 +1103,8 @@ ACTION_ERROR_RESPONSES = {
     ),
     responses=ACTION_ERROR_RESPONSES,
 )
-async def confirm_ai_action(action_id: ActionId) -> ai_actions.ActionView:
-    return await chat.decide_action(action_id, True, client="web")
+async def confirm_ai_action(action_id: ActionId, viewer: Viewer) -> ai_actions.ActionView:
+    return await chat.decide_action(action_id, True, owner_id=viewer.owner_id, client=chat_client(viewer))
 
 
 @app.post(
@@ -875,8 +1114,8 @@ async def confirm_ai_action(action_id: ActionId) -> ai_actions.ActionView:
     description="Нічого не записується. Повторне скасування — без помилки.",
     responses=ACTION_ERROR_RESPONSES,
 )
-async def cancel_ai_action(action_id: ActionId) -> ai_actions.ActionView:
-    return await chat.decide_action(action_id, False, client="web")
+async def cancel_ai_action(action_id: ActionId, viewer: Viewer) -> ai_actions.ActionView:
+    return await chat.decide_action(action_id, False, owner_id=viewer.owner_id, client=chat_client(viewer))
 
 
 class ActionEditIn(BaseModel):
@@ -900,10 +1139,11 @@ class ActionEditIn(BaseModel):
     ),
     responses={**ACTION_ERROR_RESPONSES, 422: {"description": "Неправильні дані або нічого не змінено"}},
 )
-async def edit_ai_action(action_id: ActionId, body: ActionEditIn) -> ai_actions.ActionView:
+async def edit_ai_action(action_id: ActionId, body: ActionEditIn, viewer: Viewer) -> ai_actions.ActionView:
     return await chat.edit_action(
         action_id,
-        client="web",
+        owner_id=viewer.owner_id,
+        client=chat_client(viewer),
         category_id=body.category_id,
         operation_date=body.date,
         amount=body.amount,
@@ -918,13 +1158,14 @@ async def edit_ai_action(action_id: ActionId, body: ActionEditIn) -> ai_actions.
     summary="Журнал дій AI (audit log)",
     description=(
         "Останні пропозиції AI з сайту й бота: що запропоновано, коли, хто вирішив і з яким результатом "
-        "(pending, confirmed, cancelled, failed, expired)."
+        "(pending, confirmed, cancelled, failed, expired). Користувач бачить лише свої дії, адміністратор — усі."
     ),
 )
 async def list_ai_actions(
+    viewer: Viewer,
     limit: Annotated[int, Query(ge=1, le=200, description="Скільки останніх дій")] = 50,
 ) -> list[ai_actions.ActionView]:
-    return await ai_actions.recent(limit)
+    return await ai_actions.recent(limit, owner_id=viewer.owner_id)
 
 
 # ---------- Фото авто ----------
@@ -950,9 +1191,9 @@ class PhotoOut(BaseModel):
     response_class=Response,
     responses={200: {"content": {"image/jpeg": {}}}, 404: {"description": "Авто чи фото немає"}},
 )
-async def get_car_photo(car_id: Annotated[int, Path(description="Номер авто")]) -> Response:
+async def get_car_photo(car_id: Annotated[int, Path(description="Номер авто")], viewer: Viewer) -> Response:
     async with db.session_factory() as session:
-        photo = await services.get_car_photo(session, car_id)
+        photo = await services.get_car_photo(session, car_id, owner_id=viewer.owner_id)
     if photo is None:
         return JSONResponse(status_code=404, content={"detail": "Фото авто ще немає."})
     return Response(
@@ -977,11 +1218,12 @@ async def get_car_photo(car_id: Annotated[int, Path(description="Номер ав
 async def upload_car_photo(
     car_id: Annotated[int, Path(description="Номер авто")],
     photo: Annotated[UploadFile, File(description="Фото авто")],
+    viewer: Viewer,
 ) -> PhotoOut:
     # Читаємо не більше ліміту + 1 байт: більший файл не тягнемо в пам'ять повністю
     data = await photo.read(photos.MAX_UPLOAD_BYTES + 1)
     async with db.session_factory() as session:
-        saved = await services.set_car_photo(session, car_id, data)
+        saved = await services.set_car_photo(session, car_id, data, owner_id=viewer.owner_id)
         await session.commit()
     logger.info("Фото авто car_id=%s збережено (%s КБ)", car_id, saved.size_bytes // 1024)
     return PhotoOut(
@@ -999,9 +1241,9 @@ async def upload_car_photo(
     description="Після видалення знову показується фото моделі з Вікіпедії.",
     responses={404: {"description": "Авто не знайдено"}},
 )
-async def delete_car_photo(car_id: Annotated[int, Path(description="Номер авто")]) -> Response:
+async def delete_car_photo(car_id: Annotated[int, Path(description="Номер авто")], viewer: Viewer) -> Response:
     async with db.session_factory() as session:
-        await services.delete_car_photo(session, car_id)
+        await services.delete_car_photo(session, car_id, owner_id=viewer.owner_id)
         await session.commit()
     logger.info("Фото авто car_id=%s видалено", car_id)
     return Response(status_code=204)

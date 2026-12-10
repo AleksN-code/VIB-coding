@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   AUTH_REQUIRED_EVENT,
+  checkTelegramLogin,
   fetchCars,
   fetchCategories,
+  fetchMe,
   fetchSummary,
   fetchTransactions,
   fetchUsers,
@@ -10,6 +12,7 @@ import {
   uploadCarPhoto,
   login,
   logout,
+  startTelegramLogin,
 } from "./api.js";
 import AiAnalysis from "./AiAnalysis.jsx";
 import { clearSavedChats } from "./AiChat.jsx";
@@ -66,6 +69,8 @@ export default function App() {
   const [cars, setCars] = useState([]);
   const [categories, setCategories] = useState([]);
   const [users, setUsers] = useState([]);
+  // Хто увійшов: { user_id, name, is_admin, via } — адміністратор бачить усі авто, користувач — свої
+  const [me, setMe] = useState(null);
   const [selectedId, setSelectedId] = useState(carIdFromHash);
   // Вікна для авто: форма (нове або зміна) і підтвердження видалення
   const [carDialog, setCarDialog] = useState(null); // null | { car: null | {...} }
@@ -81,12 +86,14 @@ export default function App() {
     setStatus("loading");
     setError(null);
     try {
-      const [summaryData, carsData, categoriesData, usersData] = await Promise.all([
+      const [meData, summaryData, carsData, categoriesData, usersData] = await Promise.all([
+        fetchMe(),
         fetchSummary(),
         fetchCars(),
         fetchCategories(),
         fetchUsers(),
       ]);
+      setMe(meData);
       setSummary(summaryData);
       setCars(carsData);
       setCategories(categoriesData);
@@ -132,8 +139,12 @@ export default function App() {
     setSummary(null);
     setCars([]);
     setUsers([]);
+    setMe(null);
     setAuthRequired(true);
   }
+
+  // Адміністратор бачить усі авто всіх користувачів, користувач — лише свої
+  const allLabel = me && !me.is_admin ? "ваших авто" : "усіх авто";
 
   // Якщо в адресі немає авто або такого вже немає — відкриваємо перше
   const selectedCar = cars.find((car) => car.id === selectedId) ?? cars[0] ?? null;
@@ -166,6 +177,8 @@ export default function App() {
     return (
       <LoginScreen
         onLoggedIn={() => {
+          // Новий вхід може бути під іншим акаунтом — розмови AI-чату попереднього не показуємо
+          clearSavedChats();
           setAuthRequired(false);
           load();
         }}
@@ -185,13 +198,19 @@ export default function App() {
             <p className="subtitle">Фінансовий облік по авто</p>
           </div>
         </div>
-        {summary && <OverallLine summary={summary} carsCount={cars.length} loadedAt={loadedAt} />}
+        {summary && <OverallLine summary={summary} carsCount={cars.length} loadedAt={loadedAt} label={allLabel} />}
         <div className="header-actions">
+          {me && (
+            <span className="user-chip" title={me.via === "password" ? "Вхід за паролем" : "Вхід через Telegram"}>
+              <span className="user-name">{me.name}</span>
+              {me.is_admin && <span className="admin-badge">Адміністратор</span>}
+            </span>
+          )}
           <button className="button" onClick={load} disabled={status === "loading"}>
             <Icon name="refresh" className={status === "loading" ? "spin" : ""} />
             {status === "loading" ? "Оновлення…" : "Оновити"}
           </button>
-          <button className="button button-ghost" onClick={handleLogout} title="Вийти з адмінки">
+          <button className="button button-ghost" onClick={handleLogout} title="Вийти з сайту">
             <Icon name="logout" />
             Вийти
           </button>
@@ -217,8 +236,8 @@ export default function App() {
             <>
               {/* AI-аналіз усіх авто — згорнутий до висновку, щоб не відсувати вкладки */}
               <AiAnalysis
-                title="AI-аналіз усіх авто"
-                chatTitle="усі авто"
+                title={`AI-аналіз ${allLabel}`}
+                chatTitle={me && !me.is_admin ? "ваші авто" : "усі авто"}
                 reloadKey={reloadKey}
                 collapsible
                 // AI-дію підтверджено — оновити підсумки, картки авто й таблицю
@@ -247,7 +266,13 @@ export default function App() {
       )}
 
       {carDialog && (
-        <CarForm car={carDialog.car} users={users} onClose={() => setCarDialog(null)} onSaved={handleCarSaved} />
+        <CarForm
+          car={carDialog.car}
+          users={users}
+          canChooseOwner={Boolean(me?.is_admin)}
+          onClose={() => setCarDialog(null)}
+          onSaved={handleCarSaved}
+        />
       )}
       {deletingCar && (
         <DeleteCarDialog car={deletingCar} onClose={() => setDeletingCar(null)} onDeleted={handleCarDeleted} />
@@ -256,9 +281,142 @@ export default function App() {
   );
 }
 
-// Екран входу: пароль іде лише в POST /api/login; у браузері він не зберігається.
-// Backend у відповідь ставить cookie сесії (HttpOnly), далі браузер додає його сам.
+// Як часто сайт питає backend, чи підтверджено вхід у боті
+const LOGIN_POLL_MS = 2000;
+
+// Екран входу. Основний спосіб — через Telegram-бота:
+//   «Увійти через Telegram» → backend дає посилання й код перевірки → бот: «Підтвердити вхід»
+//   → сайт кожні 2 с питає backend і після підтвердження отримує сесію (cookie HttpOnly).
+// Запасний — пароль адміністратора (ADMIN_PASSWORD): іде лише в POST /api/login, у браузері не зберігається.
 function LoginScreen({ onLoggedIn }) {
+  const [showPassword, setShowPassword] = useState(false);
+  return (
+    <div className="login-page">
+      <div className="login-card">
+        <span className="logo" aria-hidden="true">
+          <LogoMark />
+        </span>
+        <h1>Car Finance</h1>
+        <p className="subtitle">Вхід на сайт</p>
+
+        <TelegramLogin onLoggedIn={onLoggedIn} />
+
+        {showPassword ? (
+          <PasswordLogin onLoggedIn={onLoggedIn} />
+        ) : (
+          <button type="button" className="link-button login-note" onClick={() => setShowPassword(true)}>
+            Увійти за паролем адміністратора
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TelegramLogin({ onLoggedIn }) {
+  // null — ще не почали; { link, code, until } — чекаємо підтвердження в боті
+  const [waiting, setWaiting] = useState(null);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const finished = useRef(false);
+
+  async function start() {
+    setBusy(true);
+    setError(null);
+    // Вкладку відкриваємо одразу після кліку: інакше браузер може заблокувати її як спливаюче вікно
+    const tab = window.open("about:blank", "_blank");
+    if (tab) tab.opener = null; // сторінка Telegram не отримає доступу до нашої вкладки
+    try {
+      const data = await startTelegramLogin();
+      finished.current = false;
+      setWaiting({ link: data.link, code: data.code, until: Date.now() + data.expires_in * 1000 });
+      if (tab) tab.location.href = data.link;
+    } catch (err) {
+      tab?.close();
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Поки чекаємо — кожні 2 с питаємо backend, чи натиснули «Підтвердити вхід» у боті
+  useEffect(() => {
+    if (!waiting) return undefined;
+    const timer = setInterval(async () => {
+      if (finished.current) return;
+      if (Date.now() > waiting.until) {
+        finished.current = true;
+        setWaiting(null);
+        setError("Час на підтвердження минув. Спробуйте ще раз.");
+        return;
+      }
+      try {
+        const result = await checkTelegramLogin();
+        if (result.status === "pending" || finished.current) return;
+        finished.current = true;
+        setWaiting(null);
+        if (result.status === "confirmed") {
+          onLoggedIn();
+        } else {
+          setError(result.detail);
+        }
+      } catch {
+        // мережа на мить зникла — спробуємо ще раз через 2 с
+      }
+    }, LOGIN_POLL_MS);
+    return () => clearInterval(timer);
+  }, [waiting, onLoggedIn]);
+
+  if (waiting) {
+    return (
+      <div className="telegram-wait" role="status">
+        <p>
+          У Telegram відкрийте бота й натисніть <strong>«Підтвердити вхід»</strong>. Бот покаже код — він має збігатися:
+        </p>
+        <div className="login-code" aria-label={`Код перевірки ${waiting.code}`}>
+          {waiting.code}
+        </div>
+        <p className="muted">Чекаю підтвердження…</p>
+        <div className="telegram-wait-actions">
+          <a className="button" href={waiting.link} target="_blank" rel="noreferrer">
+            <Icon name="send" />
+            Відкрити Telegram ще раз
+          </a>
+          <button
+            type="button"
+            className="button button-ghost"
+            onClick={() => {
+              finished.current = true;
+              setWaiting(null);
+            }}
+          >
+            Скасувати
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {error && (
+        <div className="form-error" role="alert">
+          <Icon name="warning" />
+          <span>{error}</span>
+        </div>
+      )}
+      <button type="button" className="button button-primary login-button" onClick={start} disabled={busy}>
+        <Icon name="send" />
+        {busy ? "Зачекайте…" : "Увійти через Telegram"}
+      </button>
+      <p className="muted login-note">
+        Вхід підтверджується в нашому Telegram-боті. Ви побачите лише свої авто; адміністратори — усі.
+      </p>
+    </>
+  );
+}
+
+function PasswordLogin({ onLoggedIn }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -283,54 +441,47 @@ function LoginScreen({ onLoggedIn }) {
   }
 
   return (
-    <div className="login-page">
-      <form className="login-card" onSubmit={submit} noValidate>
-        <span className="logo" aria-hidden="true">
-          <LogoMark />
-        </span>
-        <h1>Car Finance</h1>
-        <p className="subtitle">Вхід в адмінку</p>
+    <form className="password-login" onSubmit={submit} noValidate>
+      <div className="field">
+        <label htmlFor={inputId}>Пароль адміністратора</label>
+        <input
+          id={inputId}
+          type="password"
+          autoComplete="current-password"
+          autoFocus
+          value={password}
+          aria-invalid={error ? "true" : undefined}
+          onChange={(e) => {
+            setPassword(e.target.value);
+            setError(null);
+          }}
+        />
+      </div>
 
-        <div className="field">
-          <label htmlFor={inputId}>Пароль</label>
-          <input
-            id={inputId}
-            type="password"
-            autoComplete="current-password"
-            autoFocus
-            value={password}
-            aria-invalid={error ? "true" : undefined}
-            onChange={(e) => {
-              setPassword(e.target.value);
-              setError(null);
-            }}
-          />
+      {error && (
+        <div className="form-error" role="alert">
+          <Icon name="warning" />
+          <span>{error}</span>
         </div>
+      )}
 
-        {error && (
-          <div className="form-error" role="alert">
-            <Icon name="warning" />
-            <span>{error}</span>
-          </div>
-        )}
-
-        <button type="submit" className="button button-primary login-button" disabled={busy}>
-          <Icon name="lock" />
-          {busy ? "Перевірка…" : "Увійти"}
-        </button>
-        <p className="muted login-note">Пароль задається у файлі .env — змінна ADMIN_PASSWORD.</p>
-      </form>
-    </div>
+      <button type="submit" className="button login-button" disabled={busy}>
+        <Icon name="lock" />
+        {busy ? "Перевірка…" : "Увійти за паролем"}
+      </button>
+      <p className="muted login-note">Запасний вхід: пароль задається у файлі .env — змінна ADMIN_PASSWORD.</p>
+    </form>
   );
 }
 
 // Загальні цифри по всіх авто — компактні колонки в шапці, поруч із заголовком
-function OverallLine({ summary, carsCount, loadedAt }) {
+function OverallLine({ summary, carsCount, loadedAt, label }) {
   const balanceTone = summary.balance.usd < 0 ? "expense" : "income";
+  const heading = label === "ваших авто" ? "Усього по ваших авто" : "Усього по всіх авто";
   return (
-    <section className="overall" aria-label="Усього по всіх авто">
+    <section className="overall" aria-label={heading}>
       <div className="overall-head">
-        Усього по всіх авто
+        {heading}
         {loadedAt && <span className="overall-time"> · оновлено о {loadedAt.toLocaleTimeString("uk-UA")}</span>}
       </div>
       <div className="overall-stats">

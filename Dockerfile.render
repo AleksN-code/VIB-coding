@@ -1,0 +1,48 @@
+# Образ для Render: один Web Service — сайт (React), API (FastAPI) і Telegram-бот (webhook).
+# Локальна розробка — як і раніше, docker-compose.yml і Dockerfile.
+#
+# Перевірити локально:
+#   docker build -f Dockerfile.render -t car-finance-render .
+#   docker run --rm -p 127.0.0.1:10000:10000 --env-file .env car-finance-render
+
+# ---------- Крок 1: Node збирає React у статичні файли (frontend/dist) ----------
+FROM node:22-alpine AS frontend
+
+WORKDIR /frontend
+# Спершу лише залежності — шар кешується, поки package*.json не зміниться
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+# ---------- Крок 2: Python запускає FastAPI, який віддає і API, і зібраний React ----------
+FROM python:3.12-slim
+
+# Логи одразу в Render Logs, без буферизації; режим «сайт в інтернеті» (див. .env.example)
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    APP_ENV=production
+
+WORKDIR /bot
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Код бота й спільна логіка, API, міграції бази — і лише результат збирання React.
+# Node, node_modules і вихідний код React в образ не потрапляють. .env — теж (див. .dockerignore):
+# секрети Render передає через Environment Variables.
+COPY app/ ./app/
+COPY api/ ./api/
+COPY alembic.ini ./
+COPY migrations/ ./migrations/
+COPY --from=frontend /frontend/dist ./frontend/dist
+
+# Запуск не від root
+RUN useradd --create-home appuser
+USER appuser
+
+# Render сам задає порт у змінній PORT (за замовчуванням 10000).
+# 1) міграції бази до останньої версії; 2) сервер на 0.0.0.0:$PORT — інакше Render його не побачить.
+# --proxy-headers: Render приймає HTTPS і передає запит далі по HTTP — FastAPI має знати,
+# що для браузера це https.
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn api.render_app:app --host 0.0.0.0 --port ${PORT:-10000} --proxy-headers --forwarded-allow-ips='*' --no-server-header"]
