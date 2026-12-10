@@ -179,7 +179,10 @@ class AiAction(Base):
 
     __tablename__ = "ai_actions"
     __table_args__ = (
-        CheckConstraint("action_type in ('create_expense', 'update_transaction')", name="ck_ai_actions_type"),
+        CheckConstraint(
+            "action_type in ('create_expense', 'update_transaction', 'delete_transaction')",  # 0007: + delete
+            name="ck_ai_actions_type",
+        ),
         CheckConstraint(
             "status in ('pending', 'confirmed', 'cancelled', 'failed', 'expired')", name="ck_ai_actions_status"
         ),

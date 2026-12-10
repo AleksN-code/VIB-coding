@@ -879,6 +879,39 @@ async def cancel_ai_action(action_id: ActionId) -> ai_actions.ActionView:
     return await chat.decide_action(action_id, False, client="web")
 
 
+class ActionEditIn(BaseModel):
+    """Форма «Змінити» в картці дії: авто й тип дії не змінюються."""
+
+    category_id: int
+    date: date
+    amount: Decimal
+    currency: Literal["UAH", "USD"]
+    description: str | None = None
+
+
+@app.put(
+    "/api/ai/actions/{action_id}",
+    response_model=ai_actions.ActionView,
+    summary="Виправити дію, запропоновану AI (нова чернетка)",
+    description=(
+        "Нічого не записує в операції: backend перевіряє дані тими самими правилами, що й форми, "
+        "і створює нову чернетку (pending) замість цієї — у журналі видно обидві. "
+        "Записати — POST .../confirm нової чернетки."
+    ),
+    responses={**ACTION_ERROR_RESPONSES, 422: {"description": "Неправильні дані або нічого не змінено"}},
+)
+async def edit_ai_action(action_id: ActionId, body: ActionEditIn) -> ai_actions.ActionView:
+    return await chat.edit_action(
+        action_id,
+        client="web",
+        category_id=body.category_id,
+        operation_date=body.date,
+        amount=body.amount,
+        currency=body.currency,
+        description=body.description,
+    )
+
+
 @app.get(
     "/api/ai/actions",
     response_model=list[ai_actions.ActionView],

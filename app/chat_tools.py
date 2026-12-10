@@ -325,7 +325,14 @@ async def _top_expenses(
 
 
 async def _find_transactions(
-    session, config: RunnableConfig, date_from=None, date_to=None, category=None, limit=DEFAULT_FOUND, car_id=None
+    session,
+    config: RunnableConfig,
+    date_from=None,
+    date_to=None,
+    category=None,
+    limit=DEFAULT_FOUND,
+    car_id=None,
+    text=None,
 ) -> dict:
     start, end = _period(date_from, date_to)
     car = await _car(session, config, car_id)
@@ -338,6 +345,9 @@ async def _find_transactions(
         )
         if category:
             stmt = stmt.where(func.lower(Category.name).startswith(category.strip().lower()))
+        if text and text.strip():
+            # Слово з опису — як текст, а не як шаблон: %, _ і \ в ньому нічого не означають
+            stmt = stmt.where(Transaction.description.icontains(text.strip(), autoescape=True))
         return stmt
 
     rows = (
@@ -429,14 +439,15 @@ async def find_transactions(
     category: Annotated[str | None, "Лише ця категорія (назва або її початок). Не передавай — усі."] = None,
     limit: Annotated[int, f"Скільки операцій показати: від 1 до {MAX_FOUND}."] = DEFAULT_FOUND,
     car_id: CarId = None,
+    text: Annotated[str | None, "Лише операції, в описі яких є це слово (наприклад «мийк»). Не передавай — усі."] = None,
     *,
     config: RunnableConfig,
 ) -> str:
     """Операції з номерами (transaction_id), нові спершу: дата, авто, тип, категорія, сума й валюта, як їх
-    ввели, опис. Виклич, щоб знайти номер операції, яку користувач хоче змінити."""
+    ввели, опис. Виклич, щоб знайти номер операції, яку користувач хоче змінити чи видалити."""
     return await _run(
         "find_transactions", config, _find_transactions,
-        date_from=date_from, date_to=date_to, category=category, limit=limit, car_id=car_id,
+        date_from=date_from, date_to=date_to, category=category, limit=limit, car_id=car_id, text=text,
     )
 
 

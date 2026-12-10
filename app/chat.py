@@ -22,6 +22,7 @@
 """
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -93,9 +94,12 @@ class ChatReply(BaseModel):
         )
     )
     model: str = Field(description="Модель Gemini, яка відповіла (основна чи запасна)")
-    action: ActionView | None = Field(
-        default=None,
-        description="Запропонована дія (чернетка) — показати картку з кнопками «Підтвердити» / «Скасувати»",
+    actions: list[ActionView] = Field(
+        default_factory=list,
+        description=(
+            "Запропоновані дії (чернетки) — по картці з кнопками «Підтвердити» / «Скасувати» на кожну. "
+            "Кілька — коли витрату пропонують на кожне з кількох авто"
+        ),
     )
 
 
@@ -415,18 +419,33 @@ async def ask(
     reply = state["messages"][-1]
     answer = _answer_text(reply)
     model = reply.response_metadata.get("chat_model", "?")
-    tools_used = [m.name for m in _turns(state["messages"])[-1] if isinstance(m, ToolMessage)]
-    # У цій відповіді AI запропонував дію — віддаємо картку чернетки (якщо її створено)
-    action = await ai_actions.pending_for_thread(thread_id) if PROPOSE_TOOL_NAMES & set(tools_used) else None
+    turn = _turns(state["messages"])[-1]
+    tools_used = [m.name for m in turn if isinstance(m, ToolMessage)]
+    # Які чернетки AI створив у цій відповіді — їхні номери повертають action tools
+    action_ids = [_action_id(m) for m in turn if isinstance(m, ToolMessage) and m.name in PROPOSE_TOOL_NAMES]
+    action_ids = [action_id for action_id in action_ids if action_id is not None]
+    actions: list[ActionView] = []
+    if action_ids:
+        # Нові пропозиції замінюють чернетки попередніх відповідей цієї розмови
+        await ai_actions.replace_older(thread_id, action_ids)
+        actions = await ai_actions.pending_views(action_ids)
     # Без тексту питання й відповіді — лише довжини
     logger.info(
         "AI-чат %s thread=%s car_id=%s: відповідь за %.1f с, модель %s, prompt %s, tools: %s; "
         "питання %s симв., відповідь %s симв.%s",
         client, thread_id, car_id, time.monotonic() - started, model, prompts.CHAT_PROMPT_VERSION,
         ", ".join(tools_used) or "—", len(text), len(answer),
-        f" Запропоновано дію #{action.action_id}." if action else "",
+        f" Запропоновано дії: {', '.join(f'#{a.action_id}' for a in actions)}." if actions else "",
     )
-    return ChatReply(answer=answer, thread_id=thread_id, new_thread=new_thread, model=model, action=action)
+    return ChatReply(answer=answer, thread_id=thread_id, new_thread=new_thread, model=model, actions=actions)
+
+
+def _action_id(message: ToolMessage) -> int | None:
+    """Номер чернетки з результату action tool ({"action_id": …}); помилка — None."""
+    try:
+        return json.loads(message.text).get("action_id")
+    except (ValueError, AttributeError):
+        return None
 
 
 # ---------- Рішення людини щодо запропонованої дії ----------
@@ -451,9 +470,25 @@ async def decide_action(
     source = "bot" if client.startswith("tg:") else "web"
     decide = ai_actions.confirm if confirm else ai_actions.cancel
     view = await decide(action_id, owner_id=owner_id, source=source)
-    thread = _threads.get(view.thread_id)
-    if thread is not None:
-        note = _decision_note(view)
-        if note not in thread.notes:  # повторне «Скасувати» не дублює примітку
-            thread.notes.append(note)
+    _add_note(view.thread_id, _decision_note(view))
     return view
+
+
+async def edit_action(action_id: int, *, owner_id: int | None = None, client: str = "web", **fields) -> ActionView:
+    """Людина виправила чернетку у формі «Змінити» (сайт): нова чернетка замість старої.
+    Модель дізнається про це з примітки — і на «а що там записано?» відповість з новими даними."""
+    source = "bot" if client.startswith("tg:") else "web"
+    view = await ai_actions.edit(action_id, owner_id=owner_id, source=source, **fields)
+    card = "; ".join(f"{item.label}: {item.value}" for item in view.items)
+    _add_note(
+        view.thread_id,
+        f"[Службова примітка: користувач вручну змінив чернетку #{action_id} — тепер це дія #{view.action_id} "
+        f"({card}); вона чекає на «Підтвердити».]",
+    )
+    return view
+
+
+def _add_note(thread_id: str, note: str) -> None:
+    thread = _threads.get(thread_id)
+    if thread is not None and note not in thread.notes:  # повторне «Скасувати» не дублює примітку
+        thread.notes.append(note)

@@ -11,15 +11,22 @@ AI сам не змінює фінансові дані. Його action tools (
 
 Що AI може запропонувати (і тільки це):
 - create_expense — нову витрату на авто;
-- update_transaction — змінити категорію, суму, валюту, дату чи опис однієї наявної витрати.
-Видалення, продаж авто, масові зміни й будь-який SQL — ні: таких tools немає.
+- update_transaction — змінити категорію, суму, валюту, дату чи опис однієї наявної витрати;
+- delete_transaction — видалити одну витрату (міграція 0007). Повні дані видаленої операції
+  лишаються в журналі (previous).
+Видалення продажу чи авто, масові зміни й будь-який SQL — ні: таких tools немає.
+Витрата на кілька авто («по 3000 грн на кожне») — це кілька окремих чернеток, по одній на авто
+(не більше MAX_PROPOSALS_PER_TURN за відповідь): кожну людина бачить, кожна окремо в журналі.
+«Підтвердити всі» в боті й на сайті — лише натискає «Підтвердити» по черзі на кожній; видалення
+туди не входять — кожне людина підтверджує окремо.
 
 Захист:
 - payload — рівно ті поля, які приймає app/services.py; зайве поле → дію відхилено;
 - категорія — лише одна з категорій витрат у базі; авто й операція — лише в межах розмови;
 - підтвердити може лише той, хто розмовляв: адмінка — свої чернетки з сайту, користувач
   бота — лише свої;
-- чернетка діє ACTION_TTL; в одній розмові — одна активна чернетка (нова замінює попередню);
+- чернетка діє ACTION_TTL; нова відповідь з пропозиціями скасовує чернетки попередніх відповідей;
+- сума й валюта — лише ті, що назвала людина (або частка названої суми), — модель не вгадує;
 - confirm блокує рядок чернетки (SELECT … FOR UPDATE): друге натискання вже бачить
   статус confirmed і нічого не записує вдруге;
 - зміна операції не застосовується, якщо операцію змінили після пропозиції.
@@ -31,13 +38,16 @@ payload) → коли (created_at, decided_at) → з яким результа�
 
 import json
 import logging
+import re
 import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
 
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
+from langgraph.prebuilt import InjectedState
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import func, select, update
@@ -52,13 +62,16 @@ logger = logging.getLogger(__name__)
 
 # Скільки діє чернетка: далі підтвердити не можна — статус expired
 ACTION_TTL = timedelta(minutes=30)
+# Скільки дій AI може запропонувати в одній відповіді (наприклад, по витраті на кожне авто)
+MAX_PROPOSALS_PER_TURN = 10
 
 CREATE_EXPENSE = "create_expense"
 UPDATE_TRANSACTION = "update_transaction"
+DELETE_TRANSACTION = "delete_transaction"
 
 PENDING, CONFIRMED, CANCELLED, FAILED, EXPIRED = "pending", "confirmed", "cancelled", "failed", "expired"
 
-TITLES = {CREATE_EXPENSE: "Нова витрата", UPDATE_TRANSACTION: "Зміна операції"}
+TITLES = {CREATE_EXPENSE: "Нова витрата", UPDATE_TRANSACTION: "Зміна операції", DELETE_TRANSACTION: "Видалення операції"}
 CURRENCY_SIGNS = {"UAH": "грн", "USD": "$"}
 
 
@@ -84,7 +97,15 @@ class UpdatePayload(ExpensePayload):
     transaction_id: int
 
 
-ACTION_PAYLOADS = {CREATE_EXPENSE: ExpensePayload, UPDATE_TRANSACTION: UpdatePayload}
+class DeletePayload(BaseModel):
+    """Видалення витрати: лише номер операції. Як вона виглядала — у previous (для картки й журналу)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: int
+
+
+ACTION_PAYLOADS = {CREATE_EXPENSE: ExpensePayload, UPDATE_TRANSACTION: UpdatePayload, DELETE_TRANSACTION: DeletePayload}
 
 
 # ---------- Що бачить людина: картка дії (React і бот) ----------
@@ -104,6 +125,10 @@ class ActionView(BaseModel):
     status: str = Field(description="pending, confirmed, cancelled, failed або expired")
     source: str = Field(description="web — адмінка, bot — Telegram-бот")
     items: list[ActionItem]
+    payload: dict = Field(
+        description="Дані дії як є (car_id, category_id, operation_date, amount, currency, description) — "
+        "для форми «Змінити»"
+    )
     warning: str | None = Field(default=None, description="Попередження, наприклад можливий дубль")
     transaction_id: int | None = Field(default=None, description="Яку операцію змінюємо / яку створено")
     result: str | None = None
@@ -141,16 +166,20 @@ async def _fields(session: AsyncSession, data: dict) -> dict[str, str]:
 
 
 async def view_action(session: AsyncSession, action: AiAction) -> ActionView:
-    new = await _fields(session, action.payload)
-    old = await _fields(session, action.previous) if action.previous else {}
-    if old.get("Опис") and "Опис" not in new:
-        new["Опис"] = "—"
-    items = [
-        ActionItem(label=label, value=value, old=old[label] if label in old and old[label] != value else None)
-        for label, value in new.items()
-    ]
+    if action.action_type == DELETE_TRANSACTION:
+        # Видалення: показуємо операцію, яку буде видалено (як вона була на момент пропозиції)
+        items = [ActionItem(label=label, value=value) for label, value in (await _fields(session, action.previous)).items()]
+    else:
+        new = await _fields(session, action.payload)
+        old = await _fields(session, action.previous) if action.previous else {}
+        if old.get("Опис") and "Опис" not in new:
+            new["Опис"] = "—"
+        items = [
+            ActionItem(label=label, value=value, old=old[label] if label in old and old[label] != value else None)
+            for label, value in new.items()
+        ]
     title = TITLES.get(action.action_type, action.action_type)
-    if action.action_type == UPDATE_TRANSACTION:
+    if action.action_type in (UPDATE_TRANSACTION, DELETE_TRANSACTION):
         title += f" #{action.transaction_id}"
     return ActionView(
         action_id=action.id,
@@ -160,6 +189,7 @@ async def view_action(session: AsyncSession, action: AiAction) -> ActionView:
         status=action.status,
         source=action.source,
         items=items,
+        payload=action.payload,
         warning=action.warning,
         transaction_id=action.transaction_id,
         result=action.result,
@@ -241,27 +271,108 @@ async def _expense_category(session: AsyncSession, name: str) -> Category:
     )
 
 
+# ---------- Чи назвав це користувач сам (а не модель вгадала) ----------
+#
+# Інструкція просить модель перепитати суму й валюту, але модель інколи «підставляє» їх сама.
+# Тому backend перевіряє: сума й валюта мають бути в останніх повідомленнях людини.
+
+# Скільки останніх повідомлень людини дивимось: питання + відповіді на уточнення
+SAID_MESSAGES = 3
+CURRENCY_WORDS = {
+    "UAH": re.compile(r"грн|грив|₴|\buah\b|\bгр\b", re.IGNORECASE),
+    "USD": re.compile(r"\$|дол|\busd\b|бакс|\bу\.?\s?о\b", re.IGNORECASE),
+}
+# Числа в тексті: «1500», «1 500», «99,50», «2к», «1.5 тис»
+NUMBER_RE = re.compile(r"(\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?)\s*(тис|к\b|k\b)?", re.IGNORECASE)
+
+
+def user_words(state: dict) -> str:
+    """Останні повідомлення людини в розмові — без службових приміток про рішення."""
+    texts = [m.text for m in state.get("messages", []) if isinstance(m, HumanMessage)][-SAID_MESSAGES:]
+    lines = [line for text in texts for line in text.splitlines() if not line.startswith("[Службова примітка")]
+    return "\n".join(lines)
+
+
+def _numbers(text: str) -> set[Decimal]:
+    found = set()
+    for number, thousands in NUMBER_RE.findall(text):
+        value = Decimal(re.sub(r"[ \u00a0\u202f]", "", number).replace(",", "."))
+        found.add(value)
+        if thousands:
+            found.add(value * 1000)
+    return found
+
+
+def _check_said(said: str, amount: Decimal | None = None, currency: str | None = None) -> None:
+    """Сума й валюта — лише ті, що назвала людина. Ні — модель має перепитати, а не вгадувати.
+
+    Сума може бути й часткою названої: «3000 грн порівну на 3 авто» → по 1000 (до MAX_PROPOSALS_PER_TURN частин).
+    """
+    if amount is not None:
+        named = _numbers(said)
+        if not any(
+            abs(amount * parts - number) <= rules.CENT * parts
+            for number in named
+            for parts in range(1, MAX_PROPOSALS_PER_TURN + 1)
+        ):
+            raise ToolInputError(
+                f"Користувач не називав суму {amount}. Не вгадуй: запитай, яка сума, і чекай відповіді."
+            )
+    if currency is not None:
+        named = {code for code, words in CURRENCY_WORDS.items() if words.search(said)}
+        if currency not in named:
+            raise ToolInputError(
+                "Користувач не назвав валюту. Не вгадуй: запитай «у гривнях чи доларах?» і чекай відповіді."
+                if not named
+                else f"Користувач назвав валюту {', '.join(sorted(named))}, а не {currency}."
+            )
+
+
 # ---------- Підготовка чернетки ----------
 
 
 async def _build_expense(
-    session, config, *, amount, currency, category, car_id=None, operation_date=None, description=None
+    session, config, *, said, amount, currency, category, car_id=None, operation_date=None, description=None
 ) -> dict:
     car = await _car(session, config, car_id)
     if car is None:
         raise ToolInputError(
             "Не вказано авто. Запитай користувача, до якого авто додати витрату (car_id — з list_cars)."
         )
+    amount = _money(amount)
+    currency = rules.check_currency((currency or "").strip().upper())
+    _check_said(said, amount, currency)
     category_row = await _expense_category(session, category)
     payload = ExpensePayload(
         car_id=car.id,
         category_id=category_row.id,
         operation_date=rules.check_operation_date(_day(operation_date, "operation_date") or rules.kyiv_today()),
-        amount=_money(amount),
-        currency=rules.check_currency((currency or "").strip().upper()),
+        amount=amount,
+        currency=currency,
         description=rules.check_description(description),
     )
-    # Можливий дубль — лише попереджаємо: дві однакові витрати бувають і насправді
+    return {
+        "action_type": CREATE_EXPENSE,
+        "payload": payload.model_dump(mode="json"),
+        "car_id": car.id,
+        "warning": await _expense_warning(session, payload),
+    }
+
+
+async def _expense_warning(session: AsyncSession, payload: ExpensePayload) -> str | None:
+    """Попередження на картці нової витрати — лише попереджаємо, не блокуємо:
+    авто вже продано (витрата зменшить його прибуток) і можливий дубль."""
+    warnings = []
+    if await crud.car_is_sold(session, payload.car_id):
+        warnings.append("Авто вже продано — ця витрата зменшить його прибуток.")
+    duplicate = await _duplicate_warning(session, payload)
+    if duplicate:
+        warnings.append(duplicate)
+    return " ".join(warnings) or None
+
+
+async def _duplicate_warning(session: AsyncSession, payload: ExpensePayload) -> str | None:
+    """Можливий дубль: дві однакові витрати бувають і насправді."""
     same = await session.scalar(
         select(Transaction.id)
         .where(
@@ -273,19 +384,16 @@ async def _build_expense(
         )
         .limit(1)
     )
-    warning = f"Схожа операція вже є: #{same} (те саме авто, категорія, дата й сума). Можливо, це дубль." if same else None
-    return {
-        "action_type": CREATE_EXPENSE,
-        "payload": payload.model_dump(mode="json"),
-        "car_id": car.id,
-        "warning": warning,
-    }
+    if same is None:
+        return None
+    return f"Схожа операція вже є: #{same} (те саме авто, категорія, дата й сума). Можливо, це дубль."
 
 
 async def _build_update(
     session,
     config,
     *,
+    said,
     transaction_id,
     category=None,
     amount=None,
@@ -293,23 +401,18 @@ async def _build_update(
     operation_date=None,
     description=None,
 ) -> dict:
-    owner_id, chat_car_id = _limits(config)
-    t = await crud.get_transaction(session, transaction_id, owner_id)
-    if t is None or (chat_car_id is not None and t.car_id != chat_car_id):
-        raise ToolInputError(f"Операції #{transaction_id} в цій розмові немає. Номери — у find_transactions.")
-    old_category = await session.get(Category, t.category_id)
-    if old_category.type != EXPENSE:
-        raise ToolInputError(
-            "Це продаж авто — змінювати продаж AI не може. Скажи, що це робиться у формі адмінки або в боті."
-        )
+    amount = _money(amount) if amount is not None else None
+    currency = rules.check_currency(currency.strip().upper()) if currency else None
+    _check_said(said, amount, currency)
+    t = await _own_expense(session, config, transaction_id, "змінювати")
     previous = _snapshot(t)
     payload = UpdatePayload(
         transaction_id=t.id,
         car_id=t.car_id,
         category_id=(await _expense_category(session, category)).id if category else t.category_id,
         operation_date=rules.check_operation_date(_day(operation_date, "operation_date") or t.operation_date),
-        amount=_money(amount) if amount is not None else t.amount,
-        currency=rules.check_currency(currency.strip().upper()) if currency else t.currency,
+        amount=amount if amount is not None else t.amount,
+        currency=currency or t.currency,
         description=rules.check_description(description) if description is not None else t.description,
     ).model_dump(mode="json")
     if payload == previous:
@@ -323,22 +426,47 @@ async def _build_update(
     }
 
 
+async def _own_expense(session, config, transaction_id: int, verb: str) -> Transaction:
+    """Витрата в межах розмови (бот — лише свої, чат авто — лише цього авто). Продаж — ні."""
+    owner_id, chat_car_id = _limits(config)
+    t = await crud.get_transaction(session, transaction_id, owner_id)
+    if t is None or (chat_car_id is not None and t.car_id != chat_car_id):
+        raise ToolInputError(f"Операції #{transaction_id} в цій розмові немає. Номери — у find_transactions.")
+    category = await session.get(Category, t.category_id)
+    if category.type != EXPENSE:
+        raise ToolInputError(
+            f"Це продаж авто — {verb} продаж AI не може. Скажи, що це робиться у формі адмінки або в боті."
+        )
+    return t
+
+
+async def _build_delete(session, config, *, transaction_id) -> dict:
+    t = await _own_expense(session, config, transaction_id, "видаляти")
+    return {
+        "action_type": DELETE_TRANSACTION,
+        "payload": DeletePayload(transaction_id=t.id).model_dump(mode="json"),
+        # Повні дані операції: що саме видаляємо (картка) і що видалено (журнал)
+        "previous": _snapshot(t),
+        "car_id": t.car_id,
+        "transaction_id": t.id,
+    }
+
+
 async def _propose(name: str, config: RunnableConfig, build, **params) -> str:
-    """Перевірити дані й записати чернетку (pending). Попередня чернетка розмови — скасовується."""
+    """Перевірити дані й записати чернетку (pending).
+
+    Чернетки попередніх відповідей скасовує app/chat.py після відповіді (replace_older): в одній
+    відповіді AI може запропонувати кілька дій — по одній на авто, — і вони не скасовують одна одну.
+    """
     conf = config.get("configurable", {})
     thread_id = conf.get("thread_id")
     source = _source(conf.get("client", "web"))
-    shown = {k: v for k, v in params.items() if v is not None and k != "description"}
+    shown = {k: v for k, v in params.items() if v is not None and k not in ("description", "said")}
     started = time.monotonic()
     try:
         async with db.session_factory() as session:
             await _expire_old(session)
             fields = await build(session, config, **params)
-            replaced = await session.execute(
-                update(AiAction)
-                .where(AiAction.thread_id == thread_id, AiAction.status == PENDING)
-                .values(status=CANCELLED, decided_at=func.now(), error="Замінено новою пропозицією.")
-            )
             action = AiAction(
                 thread_id=thread_id,
                 source=source,
@@ -356,10 +484,8 @@ async def _propose(name: str, config: RunnableConfig, build, **params) -> str:
         logger.info("AI-дія tool %s %s thread=%s — не підготовлено: %s", name, shown, thread_id, message)
         return _json({"error": message})
     logger.info(
-        "AI-дія #%s %s запропоновано (%s, thread=%s, user_id=%s)%s за %d мс",
-        action.id, action.action_type, source, thread_id, action.user_id,
-        f"; замінено попередніх: {replaced.rowcount}" if replaced.rowcount else "",
-        (time.monotonic() - started) * 1000,
+        "AI-дія #%s %s запропоновано (%s, thread=%s, user_id=%s) за %d мс",
+        action.id, action.action_type, source, thread_id, action.user_id, (time.monotonic() - started) * 1000,
     )
     return _json(
         {
@@ -367,8 +493,8 @@ async def _propose(name: str, config: RunnableConfig, build, **params) -> str:
             "status": PENDING,
             "card": card_text(view),
             "next": (
-                "Нічого ще НЕ записано. Коротко перелічи дані з card і попроси користувача перевірити "
-                "картку нижче й натиснути «Підтвердити» або «Скасувати». Не кажи, що операцію вже записано."
+                "Нічого ще НЕ виконано. Коротко скажи, що підготовлено, і попроси користувача перевірити "
+                "картку нижче й натиснути кнопку на ній. Не кажи, що операцію вже записано, змінено чи видалено."
             ),
         }
     )
@@ -379,6 +505,39 @@ async def _propose(name: str, config: RunnableConfig, build, **params) -> str:
 Amount = Annotated[float, "Сума, яку назвав користувач, більша за 0. Не вигадуй — немає суми, запитай."]
 Currency = Annotated[str, "Валюта суми: UAH (гривні) або USD (долари). Не сказано — запитай."]
 OperationDate = Annotated[str | None, "Дата операції РРРР-ММ-ДД. Не передавай — сьогодні."]
+PROPOSE_NAMES = ("propose_expense", "propose_update_transaction", "propose_delete_transaction")
+TOO_MANY = (
+    f"Забагато пропозицій за раз — не більше {MAX_PROPOSALS_PER_TURN} в одній відповіді. "
+    "Нічого не створено: скажи користувачу й запропонуй розбити на частини."
+)
+# Витрата на кілька авто: людина має сказати, як розподілити суму («кожному», «порівну», «по 200»)
+SPLIT_RE = re.compile(r"кожн|порівну|поровну|поділ|розділ|розподіл|\bпо\s*\d", re.IGNORECASE)
+ASK_SPLIT = (
+    "Користувач не сказав, як розподілити суму між авто. Нічого не створено: запитай — "
+    "«кожному авто по N чи N порівну на всі?» — і чекай відповіді."
+)
+
+
+def _turn_proposals(state: dict) -> int:
+    """Скільки дій модель пропонує в цій відповіді (після останнього питання людини), разом з поточною."""
+    count = 0
+    for message in reversed(state.get("messages", [])):
+        if isinstance(message, HumanMessage):
+            break
+        if isinstance(message, AIMessage):
+            count += sum(1 for call in message.tool_calls if call["name"] in PROPOSE_NAMES)
+    return count
+
+
+def _turn_expense_amounts(state: dict) -> list:
+    """Суми всіх propose_expense цієї відповіді (разом з поточним викликом)."""
+    amounts = []
+    for message in reversed(state.get("messages", [])):
+        if isinstance(message, HumanMessage):
+            break
+        if isinstance(message, AIMessage):
+            amounts += [call["args"].get("amount") for call in message.tool_calls if call["name"] == "propose_expense"]
+    return amounts
 
 
 @tool
@@ -394,12 +553,21 @@ async def propose_expense(
     operation_date: OperationDate = None,
     description: Annotated[str | None, "Короткий опис витрати словами користувача, до 500 символів."] = None,
     *,
+    state: Annotated[dict, InjectedState],
     config: RunnableConfig,
 ) -> str:
-    """ЗАПРОПОНУВАТИ нову витрату на авто. Нічого не записує: створює чернетку, яку людина підтверджує
-    кнопкою. Виклич, лише коли відомі авто, сума, валюта й категорія; чого не вистачає — спершу запитай."""
+    """ЗАПРОПОНУВАТИ нову витрату на ОДНЕ авто. Нічого не записує: створює чернетку, яку людина підтверджує
+    кнопкою. Виклич, лише коли відомі авто, сума, валюта й категорія; чого не вистачає — спершу запитай.
+    Витрата на кілька авто — виклич окремо для кожного авто (car_id з list_cars)."""
+    proposals = _turn_proposals(state)
+    if proposals > MAX_PROPOSALS_PER_TURN:
+        return _json({"error": TOO_MANY})
+    # Однакова сума на кілька авто — а людина не сказала «кожному» чи «порівну»: перепитати
+    if len(_turn_expense_amounts(state)) > 1 and len(set(_turn_expense_amounts(state))) == 1:
+        if not SPLIT_RE.search(user_words(state)):
+            return _json({"error": ASK_SPLIT})
     return await _propose(
-        "propose_expense", config, _build_expense,
+        "propose_expense", config, _build_expense, said=user_words(state),
         amount=amount, currency=currency, category=category, car_id=car_id,
         operation_date=operation_date, description=description,
     )
@@ -414,21 +582,41 @@ async def propose_update_transaction(
     operation_date: Annotated[str | None, "Нова дата РРРР-ММ-ДД. Не передавай — лишити як є."] = None,
     description: Annotated[str | None, "Новий опис. Не передавай — лишити як є."] = None,
     *,
+    state: Annotated[dict, InjectedState],
     config: RunnableConfig,
 ) -> str:
     """ЗАПРОПОНУВАТИ зміну ОДНІЄЇ наявної витрати: категорії, суми, валюти, дати чи опису. Нічого не
     записує: створює чернетку, яку людина підтверджує кнопкою. Передавай лише те, що змінюється.
     Продаж авто змінювати не можна. Якщо під опис підходить кілька операцій — спершу запитай, яку саме."""
+    if _turn_proposals(state) > MAX_PROPOSALS_PER_TURN:
+        return _json({"error": TOO_MANY})
     return await _propose(
-        "propose_update_transaction", config, _build_update,
+        "propose_update_transaction", config, _build_update, said=user_words(state),
         transaction_id=transaction_id, category=category, amount=amount, currency=currency,
         operation_date=operation_date, description=description,
     )
 
 
-# Дії, які AI може лише запропонувати. Видалення, продажу й масових змін немає.
-ACTION_TOOLS = [propose_expense, propose_update_transaction]
+@tool
+async def propose_delete_transaction(
+    transaction_id: Annotated[int, "Номер витрати (transaction_id) з find_transactions. Не вгадуй."],
+    *,
+    state: Annotated[dict, InjectedState],
+    config: RunnableConfig,
+) -> str:
+    """ЗАПРОПОНУВАТИ видалити ОДНУ витрату. Нічого не видаляє: створює чернетку, яку людина підтверджує
+    кнопкою «Видалити». Кілька витрат — окремий виклик на кожну (номери з find_transactions).
+    Продаж і авто видаляти не можна. Не впевнений, яку саме операцію мають на увазі, — спершу запитай."""
+    if _turn_proposals(state) > MAX_PROPOSALS_PER_TURN:
+        return _json({"error": TOO_MANY})
+    return await _propose("propose_delete_transaction", config, _build_delete, transaction_id=transaction_id)
+
+
+# Дії, які AI може лише запропонувати. Видалення продажу чи авто й масових змін немає: кілька
+# операцій — це кілька окремих чернеток, кожну людина бачить і підтверджує, кожна окремо в журналі.
+ACTION_TOOLS = [propose_expense, propose_update_transaction, propose_delete_transaction]
 PROPOSE_TOOL_NAMES = {t.name for t in ACTION_TOOLS}
+assert PROPOSE_TOOL_NAMES == set(PROPOSE_NAMES)
 
 
 # ---------- Рішення людини: підтвердити / скасувати ----------
@@ -471,6 +659,16 @@ def _payload(action: AiAction):
 async def _execute(session: AsyncSession, action: AiAction) -> str:
     """Виконати дію звичайною бізнес-логікою (app/services.py) — як форма адмінки чи бот."""
     p = _payload(action)
+    if action.action_type == DELETE_TRANSACTION:
+        t = await crud.get_transaction(session, p.transaction_id, action.user_id)
+        if t is None:
+            raise NotFoundError(f"Операцію #{p.transaction_id} не знайдено — можливо, її вже видалено.")
+        # Видаляємо рівно ту операцію, яку людина бачила на картці
+        if _snapshot(t) != action.previous:
+            raise ConflictError(f"Операцію #{t.id} змінили після пропозиції — нічого не видалено.")
+        await services.delete_transaction(session, t.id, owner_id=action.user_id)
+        return f"видалено операцію #{t.id}"
+
     fields = {
         "car_id": p.car_id,
         "category_id": p.category_id,
@@ -528,6 +726,71 @@ async def confirm(action_id: int, *, owner_id: int | None = None, source: str = 
     return view
 
 
+async def edit(
+    action_id: int,
+    *,
+    category_id: int,
+    operation_date: date,
+    amount: Decimal,
+    currency: str,
+    description: str | None,
+    owner_id: int | None = None,
+    source: str = "web",
+) -> ActionView:
+    """Людина виправила чернетку у формі «Змінити». Нічого не записується в операції: backend
+    перевіряє дані тими самими правилами й створює нову чернетку замість цієї (у журналі видно обидві)."""
+    async with db.session_factory() as session:
+        await _expire_old(session)
+        await session.commit()
+        old = await _locked(session, action_id, owner_id, source)
+        _check_pending(old)
+        category = await crud.get_category(session, category_id)
+        if category is None or category.type != EXPENSE:
+            raise ValidationError("Оберіть категорію витрат.")
+        if old.action_type == DELETE_TRANSACTION:
+            raise ValidationError("Видалення не змінюють — скасуйте картку, якщо видаляти не потрібно.")
+        schema = ACTION_PAYLOADS[old.action_type]
+        payload = schema(
+            **{
+                **old.payload,
+                "category_id": category.id,
+                "operation_date": rules.check_operation_date(operation_date),
+                "amount": rules.check_amount(amount).quantize(rules.CENT),
+                "currency": rules.check_currency(currency),
+                "description": rules.check_description(description),
+            }
+        )
+        data = payload.model_dump(mode="json")
+        if data == old.payload:
+            raise ValidationError("Нічого не змінено.")
+        if old.previous is not None and data == {**old.previous}:
+            raise ValidationError("Нічого не змінюється порівняно з операцією.")
+        new = AiAction(
+            thread_id=old.thread_id,
+            action_type=old.action_type,
+            payload=data,
+            previous=old.previous,
+            source=old.source,
+            user_id=old.user_id,
+            car_id=old.car_id,
+            transaction_id=old.transaction_id,
+            warning=await _expense_warning(session, payload) if old.action_type == CREATE_EXPENSE else None,
+            expires_at=datetime.now().astimezone() + ACTION_TTL,
+        )
+        session.add(new)
+        await session.flush()
+        old.status, old.decided_at = CANCELLED, func.now()
+        old.result = f"змінено вручну → дія #{new.id}"
+        await session.commit()
+        await session.refresh(new)
+        view = await view_action(session, new)
+    logger.info(
+        "AI-дія #%s %s змінено вручну → нова чернетка #%s (%s, thread=%s)",
+        action_id, view.action_type, view.action_id, source, view.thread_id,
+    )
+    return view
+
+
 async def cancel(action_id: int, *, owner_id: int | None = None, source: str = "web") -> ActionView:
     """Скасувати чернетку: нічого не записується. Повторне скасування — без помилки."""
     async with db.session_factory() as session:
@@ -543,15 +806,30 @@ async def cancel(action_id: int, *, owner_id: int | None = None, source: str = "
         return await view_action(session, action)
 
 
-async def pending_for_thread(thread_id: str) -> ActionView | None:
-    """Активна чернетка розмови — щоб показати картку разом з відповіддю чату."""
+async def replace_older(thread_id: str, keep_ids: list[int]) -> int:
+    """AI запропонував нові дії — чернетки попередніх відповідей цієї розмови скасовуються.
+    Повертає, скільки скасовано."""
     async with db.session_factory() as session:
-        action = await session.scalar(
-            select(AiAction).where(
-                AiAction.thread_id == thread_id, AiAction.status == PENDING, AiAction.expires_at > func.now()
-            )
+        result = await session.execute(
+            update(AiAction)
+            .where(AiAction.thread_id == thread_id, AiAction.status == PENDING, AiAction.id.not_in(keep_ids))
+            .values(status=CANCELLED, decided_at=func.now(), result="замінено новою пропозицією")
         )
-        return await view_action(session, action) if action else None
+        await session.commit()
+    if result.rowcount:
+        logger.info("AI-чат thread=%s: попередні чернетки скасовано (%s) — є нові пропозиції", thread_id, result.rowcount)
+    return result.rowcount
+
+
+async def pending_views(action_ids: list[int]) -> list[ActionView]:
+    """Чернетки, які AI щойно запропонував, — щоб показати картки разом з відповіддю чату."""
+    async with db.session_factory() as session:
+        actions = await session.scalars(
+            select(AiAction)
+            .where(AiAction.id.in_(action_ids), AiAction.status == PENDING, AiAction.expires_at > func.now())
+            .order_by(AiAction.id)
+        )
+        return [await view_action(session, action) for action in actions]
 
 
 async def recent(limit: int = 50) -> list[ActionView]:
