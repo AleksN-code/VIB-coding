@@ -38,7 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import auth
 from api.car_images import find_car_image
-from app import ai, ai_actions, chat, db, photos, services, web_login
+from app import ai, ai_actions, chat, db, photos, services, telegram_webhook, web_login
 from app.errors import (
     AiBadResponseError,
     AiBusyError,
@@ -55,6 +55,11 @@ from app.models import EXPENSE, INCOME, Car, CarPhoto, Category, Transaction, Us
 
 load_dotenv()
 
+# APP_ENV=production — сайт працює в інтернеті через HTTPS (Render):
+# cookie лише через HTTPS, адреса відвідувача — із заголовків проксі, без /docs.
+# Локально змінна не задана — усе як раніше.
+PRODUCTION = os.getenv("APP_ENV", "").strip().lower() == "production"
+
 # Записи API (хто що створив, змінив, видалив) — у логи контейнера: docker compose logs api
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 logger = logging.getLogger("api")
@@ -65,7 +70,7 @@ Money = Annotated[Decimal, PlainSerializer(float, return_type=float, when_used="
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app: FastAPI):
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         raise RuntimeError("Не задано DATABASE_URL. Додайте його у файл .env (див. .env.example).")
@@ -73,7 +78,12 @@ async def lifespan(_: FastAPI):
     await db.check_db()
     # Пароль і адміністратори — лише з .env; без пароля вхід закрито для всіх
     auth.configure(os.getenv("ADMIN_PASSWORD"), os.getenv("ADMIN_TELEGRAM_IDS"))
+    # На хостингу бот працює в цьому ж процесі: Telegram надсилає оновлення на сайт (webhook).
+    # Локально бот — окремий контейнер (polling), тут нічого не вмикаємо.
+    app.state.telegram = await telegram_webhook.start() if PRODUCTION else None
     yield
+    if app.state.telegram is not None:
+        await app.state.telegram.close()
     await db.close_db()
 
 
@@ -85,6 +95,10 @@ app = FastAPI(
     ),
     version="0.2.0",
     lifespan=lifespan,
+    # Опис API (/docs) — лише локально: в інтернеті він не потрібен і підказує, що атакувати
+    docs_url=None if PRODUCTION else "/docs",
+    redoc_url=None if PRODUCTION else "/redoc",
+    openapi_url=None if PRODUCTION else "/openapi.json",
 )
 
 
@@ -132,7 +146,8 @@ FIELD_ERRORS = {
 
 # Адреси, доступні без входу. Усі інші /api/... — тільки з дійсною сесією,
 # тож нові endpoint-и захищені автоматично, навіть якщо про це забути.
-PUBLIC_PATHS = {"/api/health", "/api/login", "/api/logout", "/api/login/telegram"}
+# Webhook Telegram — теж без сесії: його захищає секретний заголовок (перевірка в самому endpoint).
+PUBLIC_PATHS = {"/api/health", "/api/login", "/api/logout", "/api/login/telegram", telegram_webhook.WEBHOOK_PATH}
 
 
 @app.middleware("http")
@@ -319,6 +334,22 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
+# include_in_schema=False: службова адреса для Telegram, у описі API її не показуємо
+@app.post(telegram_webhook.WEBHOOK_PATH, include_in_schema=False)
+async def telegram_update(request: Request) -> Response:
+    hook: telegram_webhook.WebhookBot | None = request.app.state.telegram
+    if hook is None:  # локально або бот на сервері не увімкнувся
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    if not hook.secret_ok(request.headers.get(telegram_webhook.TELEGRAM_CHECK_HEADER)):
+        logger.warning("Запит на webhook без правильного секрету — відхилено")
+        return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+    try:
+        hook.accept(await request.json())
+    except ValueError:  # не JSON або не схоже на оновлення Telegram
+        return JSONResponse(status_code=400, content={"detail": "Bad Request"})
+    return Response(status_code=200)
+
+
 class LoginIn(BaseModel):
     password: str = Field(description="Пароль адмінки — значення ADMIN_PASSWORD з .env")
 
@@ -359,7 +390,7 @@ def set_session_cookie(response: Response, token: str) -> None:
         httponly=True,  # JavaScript сторінки cookie не бачить
         samesite="strict",  # інші сайти не можуть надіслати запит з цим cookie
         path="/api",
-        # secure=True — коли сайт працюватиме через HTTPS (наприклад, на Render)
+        secure=PRODUCTION,  # в інтернеті — лише через HTTPS; локально http://localhost
     )
 
 
@@ -371,20 +402,47 @@ LOGIN_WAIT_PATH = "/api/login/telegram"
 # Не більше стількох нових запитів на вхід за хвилину з однієї адреси — щоб не засмічувати базу.
 # Ліміт окремий для кожної адреси: хтось один, заповнивши свій, не заблокує вхід іншим.
 LOGIN_STARTS_PER_MINUTE = 10
+# Запасний загальний ліміт: адресу за проксі можна підробити, а кожен запит — рядок у базі.
+# Звичайні люди до нього не доходять; він не дає засмітити базу тисячами запитів.
+LOGIN_STARTS_TOTAL_PER_MINUTE = 120
 _login_starts: dict[str, deque[float]] = {}
+_all_login_starts: deque[float] = deque()
+
+
+def client_address(request: Request) -> str:
+    """Адреса відвідувача — для ліміту спроб входу.
+
+    Локально — адреса з'єднання. На Render між браузером і нами стоять проксі (Cloudflare,
+    балансувальник), тому адреса з'єднання — адреса проксі; справжню вони передають у
+    заголовках: True-Client-IP (Cloudflare) або перша в X-Forwarded-For.
+    """
+    if PRODUCTION:
+        for value in (request.headers.get("true-client-ip"), request.headers.get("x-forwarded-for")):
+            first = (value or "").split(",")[0].strip()
+            if first:
+                return first[:64]
+    return request.client.host if request.client else "unknown"
+
+
+def _within_minute(times: deque[float], now: float) -> deque[float]:
+    while times and now - times[0] > 60:
+        times.popleft()
+    return times
 
 
 def login_start_allowed(address: str) -> bool:
     now = time.monotonic()
     # Прибираємо адреси, з яких давно не входили, — щоб словник не ріс без кінця
-    for key in [key for key, times in _login_starts.items() if now - times[-1] > 60]:
+    for key in [key for key, times in _login_starts.items() if not times or now - times[-1] > 60]:
         del _login_starts[key]
-    times = _login_starts.setdefault(address, deque())
-    while times and now - times[0] > 60:
-        times.popleft()
+    times = _within_minute(_login_starts.setdefault(address, deque()), now)
     if len(times) >= LOGIN_STARTS_PER_MINUTE:
         return False
+    if len(_within_minute(_all_login_starts, now)) >= LOGIN_STARTS_TOTAL_PER_MINUTE:
+        logger.warning("Загальний ліміт спроб входу через Telegram вичерпано — можлива атака")
+        return False
     times.append(now)
+    _all_login_starts.append(now)
     return True
 
 
@@ -428,9 +486,7 @@ async def start_telegram_login(request: Request) -> Response:
             status_code=503,
             content={"detail": "Вхід через Telegram не налаштовано: додайте BOT_USERNAME у файл .env і перезапустіть API."},
         )
-    # Адреса браузера. Локально її бачить сам API; на хостингу за проксі (Render) uvicorn треба
-    # запускати з --proxy-headers, інакше всі будуть «з адреси проксі»
-    if not login_start_allowed(request.client.host if request.client else "unknown"):
+    if not login_start_allowed(client_address(request)):
         return JSONResponse(status_code=429, content={"detail": "Забагато спроб входу. Зачекайте хвилину."})
 
     login = await web_login.create()
@@ -443,7 +499,13 @@ async def start_telegram_login(request: Request) -> Response:
         ).model_dump()
     )
     response.set_cookie(
-        LOGIN_WAIT_COOKIE, login.browser_secret, max_age=ttl, httponly=True, samesite="strict", path=LOGIN_WAIT_PATH
+        LOGIN_WAIT_COOKIE,
+        login.browser_secret,
+        max_age=ttl,
+        httponly=True,
+        samesite="strict",
+        path=LOGIN_WAIT_PATH,
+        secure=PRODUCTION,
     )
     return response
 

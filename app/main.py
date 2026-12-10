@@ -2298,6 +2298,18 @@ async def main() -> None:
     await db.check_db()
 
     bot = Bot(token=token)
+    # Якщо бот уже працює на Render (webhook), не заважаємо йому: polling з тим самим токеном
+    # конфліктує з webhook. Повернути бота на ПК: python -m app.telegram_webhook off
+    webhook = await bot.get_webhook_info()
+    if webhook.url:
+        logger.warning(
+            "Бот уже працює на сервері через webhook (%s) — локальний бот не запускається. "
+            "Щоб повернути бота на ПК: docker compose run --rm bot python -m app.telegram_webhook off",
+            webhook.url,
+        )
+        await bot.session.close()
+        await db.close_db()
+        return
     # Список команд для кнопки «Меню» біля поля вводу в Telegram
     await bot.set_my_commands(BOT_COMMANDS)
     logger.info("Бот запускається")

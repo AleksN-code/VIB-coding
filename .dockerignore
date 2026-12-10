@@ -1,7 +1,8 @@
 # Не передаємо в Docker під час збирання образу:
 
-# секрети
+# секрети (і будь-які копії .env)
 .env
+.env.*
 
 # Git і службові файли
 .git/
@@ -9,10 +10,17 @@
 .secrets.baseline
 
 # Python-кеш і віртуальні середовища
-__pycache__/
-*.pyc
+**/__pycache__/
+**/*.pyc
 .venv/
 venv/
+
+# React: залежності й старе збирання — Dockerfile.render збирає заново (npm ci, npm run build)
+frontend/node_modules/
+frontend/dist/
+
+# службові скрипти для перевірки секретів — у робочому образі не потрібні
+tools/
 
 # редактори
 .vscode/
