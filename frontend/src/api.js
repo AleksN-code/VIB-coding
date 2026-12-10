@@ -93,9 +93,17 @@ export const runAnalysis = (carId) =>
 
 // ---- AI-чат з пам'яттю (LangGraph на backend) ----
 // Перше повідомлення — без threadId: backend створить розмову й поверне thread_id.
-// Відповідь: { answer, thread_id, new_thread, model }
+// Відповідь: { answer, thread_id, new_thread, model, action }
+// action — запропонована AI дія (чернетка): показати картку з кнопками; без «Підтвердити» нічого не записано
 export const sendChatMessage = ({ message, threadId = null, carId = null }) =>
   request("POST", "/api/ai/chat", { message, thread_id: threadId, car_id: carId });
+
+// ---- Дії, запропоновані AI: людина підтверджує → backend перевіряє й виконує ----
+const actionPath = (id) => `/api/ai/actions/${encodeURIComponent(id)}`;
+export const confirmAiAction = (id) => request("POST", `${actionPath(id)}/confirm`);
+export const cancelAiAction = (id) => request("POST", `${actionPath(id)}/cancel`);
+// Форма «Змінити»: { category_id, date, amount, currency, description } → нова чернетка (ще не записано)
+export const editAiAction = (id, data) => request("PUT", actionPath(id), data);
 
 // data: { owner_id, brand, model, year, vin }
 export const createCar = (data) => request("POST", "/api/cars", data);

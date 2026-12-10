@@ -1377,6 +1377,144 @@ tbody tr:hover {
   animation: pulse 1.6s ease-in-out infinite;
 }
 
+/* «Запропонована дія»: AI пропонує → людина підтверджує → backend виконує */
+.action-card {
+  align-self: flex-start;
+  width: min(520px, 100%);
+  max-width: 100%;
+  border: 1px solid transparent;
+  border-bottom-left-radius: 4px;
+  background:
+    linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
+    linear-gradient(120deg, var(--cyan), var(--violet)) border-box;
+  box-shadow: var(--glow-violet);
+  white-space: normal;
+}
+
+/* пропозиція видалити витрату — червона рамка */
+.action-card.action-delete.action-pending {
+  background:
+    linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
+    linear-gradient(120deg, var(--expense), var(--pink)) border-box;
+  box-shadow: 0 0 0 1px rgba(255, 107, 154, 0.35), 0 0 22px rgba(255, 107, 154, 0.18);
+}
+
+.action-delete .action-head .icon {
+  color: var(--expense);
+}
+
+/* вирішена картка — спокійніша */
+.action-card:not(.action-pending) {
+  background:
+    linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
+    linear-gradient(var(--border), var(--border)) border-box;
+  box-shadow: none;
+}
+
+.action-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.action-head .icon {
+  color: var(--cyan);
+}
+
+.action-items {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+
+.action-item {
+  display: grid;
+  grid-template-columns: 92px 1fr;
+  gap: 10px;
+}
+
+.action-item dt {
+  color: var(--muted);
+}
+
+.action-item dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.action-item s {
+  font-weight: 400;
+}
+
+.action-warning,
+.action-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 10px 0 0;
+  font-size: 13.5px;
+}
+
+.action-warning {
+  color: var(--warning);
+}
+
+.action-hint {
+  margin: 10px 0 0;
+  font-size: 12.5px;
+}
+
+.action-status-confirmed {
+  color: var(--income);
+}
+
+.action-status-cancelled,
+.action-status-expired {
+  color: var(--muted);
+}
+
+.action-status-failed {
+  color: var(--expense);
+}
+
+.action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.action-form {
+  gap: 10px;
+}
+
+/* під картками відповіді з кількома діями: «Підтвердити всі» / «Скасувати всі» */
+.action-batch {
+  align-self: flex-start;
+  width: min(520px, 100%);
+  padding: 10px 13px;
+  border: 1px dashed rgba(167, 139, 250, 0.45);
+  border-radius: 14px;
+  font-size: 13.5px;
+}
+
+.action-batch .action-buttons {
+  margin-top: 8px;
+}
+
+.action-form .action-buttons {
+  margin-top: 2px;
+}
+
+@media (max-width: 600px) {
+  .action-form .form-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .chat-empty {
   margin: auto 0;
   text-align: center;
@@ -1835,8 +1973,8 @@ textarea {
   }
 
   .logo svg {
-    width: 32px;
-    height: 32px;
+    width: 42px;
+    height: 42px;
   }
 
   /* на телефоні — дві рівні колонки: Авто · Доходи, Витрати · Баланс */

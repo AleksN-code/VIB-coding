@@ -216,7 +216,17 @@ export default function App() {
           ) : (
             <>
               {/* AI-аналіз усіх авто — згорнутий до висновку, щоб не відсувати вкладки */}
-              <AiAnalysis title="AI-аналіз усіх авто" chatTitle="усі авто" reloadKey={reloadKey} collapsible />
+              <AiAnalysis
+                title="AI-аналіз усіх авто"
+                chatTitle="усі авто"
+                reloadKey={reloadKey}
+                collapsible
+                // AI-дію підтверджено — оновити підсумки, картки авто й таблицю
+                onDataChanged={(text) => {
+                  setNotice(text);
+                  load();
+                }}
+              />
               <CarTabs cars={cars} selectedId={selectedCar?.id} onAdd={() => setCarDialog({ car: null })} />
               {selectedCar && (
                 <CarView
@@ -393,17 +403,31 @@ function NeonGradient({ id }) {
   );
 }
 
-// Логотип: спідометр зі стрілкою вгору — авто й ріст грошей
+// Логотип: спортивне авто збоку — низький силует, спойлер, довгий капот
+// (viewBox вирізає лише авто, тому воно займає всю ширину іконки)
 function LogoMark() {
   const id = useId();
   const stroke = `url(#${id})`;
   return (
-    <svg viewBox="0 0 48 48" fill="none" width="40" height="40">
+    <svg viewBox="1 12 46 28" fill="none" width="54" height="54">
       <NeonGradient id={id} />
-      <path d="M9.5 35 A17 17 0 1 1 38.5 35" stroke={stroke} strokeWidth="3" strokeLinecap="round" />
-      <path d="M14 22.5 l2.4 1.1 M24 11 v2.6 M34 22.5 l-2.4 1.1" stroke={stroke} strokeWidth="2.2" strokeLinecap="round" />
-      <path d="M24 29 L33 17.5" stroke={stroke} strokeWidth="3.2" strokeLinecap="round" />
-      <circle cx="24" cy="29" r="3.4" fill={stroke} />
+      {/* кузов: спойлер позаду, низький дах, довгий капот, арки коліс */}
+      <path
+        d="M6.5 31 H3.8 Q2.8 31 2.8 30 V27.6 L3.2 25.4 L2.6 23.6 L7.6 23.9 L8.2 24.6 Q13 21.6 18.5 20.2 Q23.5 19.2 27.5 20.4 L32.5 23.6 Q39.5 24.3 43.8 25.9 L45.6 27.4 Q46 28.4 45.4 29.6 L44.9 30.4 Q44.5 31 43.7 31 H42 A5.5 5.5 0 0 0 31 31 H17.5 A5.5 5.5 0 0 0 6.5 31 Z"
+        stroke={stroke}
+        strokeWidth="2.1"
+        strokeLinejoin="round"
+      />
+      {/* бокове скло */}
+      <path d="M11.2 24.3 Q15 22 19.3 21.4 Q23.5 20.8 26.9 21.8 L30.3 23.9 Z" stroke={stroke} strokeWidth="1.5" strokeLinejoin="round" />
+      {/* фара й лінія боковини */}
+      <path d="M41.6 25.7 L44.3 26.8" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" />
+      <path d="M18 27.6 Q24.5 26.9 30.8 27.1" stroke={stroke} strokeWidth="1.2" strokeLinecap="round" opacity="0.7" />
+      {/* колеса */}
+      <circle cx="12" cy="31" r="4" stroke={stroke} strokeWidth="2.1" />
+      <circle cx="36.5" cy="31" r="4" stroke={stroke} strokeWidth="2.1" />
+      <circle cx="12" cy="31" r="1.2" fill={stroke} />
+      <circle cx="36.5" cy="31" r="1.2" fill={stroke} />
     </svg>
   );
 }
@@ -664,7 +688,16 @@ function CarView({ car, cars, categories, reloadKey, onChanged, onEditCar, onDel
         />
       </div>
 
-      <AiAnalysis carId={car.id} title={`AI-аналіз · ${car.title}`} chatTitle={car.title} reloadKey={reloadKey} />
+      <AiAnalysis
+        carId={car.id}
+        title={`AI-аналіз · ${car.title}`}
+        chatTitle={car.title}
+        reloadKey={reloadKey}
+        onDataChanged={(text) => {
+          setNotice(text);
+          onChanged();
+        }}
+      />
 
       <div className="panel">
         <div className="panel-head">
