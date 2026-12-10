@@ -707,11 +707,51 @@ tbody tr:hover {
 
 /* ---- Кнопки в шапці: Оновити · Вийти ---- */
 
+/* Зверху — хто увійшов (по центру), під ним в один рядок — «Оновити» і «Вийти» */
 .header-actions {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: center;
+  justify-content: end;
+  gap: 8px;
+}
+
+.header-actions .button {
+  justify-content: center;
+  padding: 7px 13px;
+  font-size: 13.5px;
+}
+
+/* Хто увійшов: ім'я з Telegram і позначка адміністратора */
+.user-chip {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 10px;
+  grid-column: 1 / -1;
+  flex-direction: column;
+  align-items: center;
+  justify-self: center;
+  gap: 3px;
+  max-width: 240px;
+  font-size: 13px;
+  text-align: center;
+}
+
+.user-name {
+  overflow: hidden;
+  max-width: 100%;
+  color: var(--text);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-badge {
+  padding: 1px 9px;
+  border: 1px solid var(--violet);
+  border-radius: 999px;
+  color: var(--violet);
+  background: rgba(167, 139, 250, 0.1);
+  font-size: 11px;
+  font-weight: 650;
 }
 
 /* ---- Екран входу ---- */
@@ -762,6 +802,68 @@ tbody tr:hover {
   margin: 0;
   font-size: 12.5px;
   text-align: center;
+}
+
+/* «Увійти за паролем адміністратора» — посилання, а не ще одна кнопка */
+.link-button {
+  align-self: center;
+  padding: 2px 4px;
+  border: 0;
+  color: var(--muted);
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.link-button:hover,
+.link-button:focus-visible {
+  color: var(--cyan);
+}
+
+.password-login {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+/* Очікування підтвердження в боті: код перевірки великими цифрами */
+.telegram-wait {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: center;
+}
+
+.telegram-wait p {
+  margin: 0;
+}
+
+.login-code {
+  align-self: center;
+  padding: 8px 22px;
+  border: 1px solid var(--cyan);
+  border-radius: var(--radius);
+  color: var(--cyan);
+  background: rgba(34, 211, 238, 0.08);
+  box-shadow: var(--glow-cyan);
+  font-size: 34px;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  font-variant-numeric: tabular-nums;
+}
+
+.telegram-wait-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
+.telegram-wait-actions .button {
+  text-decoration: none;
 }
 
 /* ---- Кнопки дій ---- */
@@ -1960,7 +2062,7 @@ textarea {
   }
 
   .header-actions {
-    justify-content: flex-start;
+    justify-content: start;
   }
 
   h1 {

@@ -23,8 +23,8 @@ AI сам не змінює фінансові дані. Його action tools (
 Захист:
 - payload — рівно ті поля, які приймає app/services.py; зайве поле → дію відхилено;
 - категорія — лише одна з категорій витрат у базі; авто й операція — лише в межах розмови;
-- підтвердити може лише той, хто розмовляв: адмінка — свої чернетки з сайту, користувач
-  бота — лише свої;
+- підтвердити може лише той, хто розмовляв: на сайті — свої чернетки з сайту (адміністратор —
+  свої, користувач — свої), у боті — свої з бота;
 - чернетка діє ACTION_TTL; нова відповідь з пропозиціями скасовує чернетки попередніх відповідей;
 - сума й валюта — лише ті, що назвала людина (або частка названої суми), — модель не вгадує;
 - confirm блокує рядок чернетки (SELECT … FOR UPDATE): друге натискання вже бачить
@@ -623,9 +623,10 @@ assert PROPOSE_TOOL_NAMES == set(PROPOSE_NAMES)
 
 
 async def _locked(session: AsyncSession, action_id: int, owner_id: int | None, source: str) -> AiAction:
-    """Чернетка з блокуванням рядка — і лише своя: адмінка — з сайту, користувач бота — своя."""
+    """Чернетка з блокуванням рядка — і лише своя: з того самого інтерфейсу (сайт чи бот) і того самого
+    користувача (owner_id; у адміністратора сайту — None, як у його чернеток)."""
     action = await session.scalar(select(AiAction).where(AiAction.id == action_id).with_for_update())
-    if action is None or action.source != source or (source == "bot" and action.user_id != owner_id):
+    if action is None or action.source != source or action.user_id != owner_id:
         raise NotFoundError("Пропозицію не знайдено.")
     return action
 
@@ -677,7 +678,7 @@ async def _execute(session: AsyncSession, action: AiAction) -> str:
         "currency": p.currency,
         "description": p.description,
         "type_": EXPENSE,  # AI працює лише з витратами
-        "owner_id": action.user_id,  # бот — лише авто цього користувача; адмінка — None
+        "owner_id": action.user_id,  # користувач (бот чи сайт) — лише свої авто; адміністратор сайту — None
     }
     if action.action_type == CREATE_EXPENSE:
         t = await services.create_transaction(session, **fields)
@@ -832,10 +833,14 @@ async def pending_views(action_ids: list[int]) -> list[ActionView]:
         return [await view_action(session, action) for action in actions]
 
 
-async def recent(limit: int = 50) -> list[ActionView]:
-    """Журнал дій AI — останні спершу (адмінка)."""
+async def recent(limit: int = 50, owner_id: int | None = None) -> list[ActionView]:
+    """Журнал дій AI — останні спершу. owner_id — лише дії цього користувача (з сайту й бота);
+    None — усі (адміністратор)."""
+    stmt = select(AiAction).order_by(AiAction.created_at.desc()).limit(limit)
+    if owner_id is not None:
+        stmt = stmt.where(AiAction.user_id == owner_id)
     async with db.session_factory() as session:
         await _expire_old(session)
         await session.commit()
-        actions = await session.scalars(select(AiAction).order_by(AiAction.created_at.desc()).limit(limit))
+        actions = await session.scalars(stmt)
         return [await view_action(session, action) for action in actions]

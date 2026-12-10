@@ -14,7 +14,7 @@ const cleanMileage = (text) => text.replace(/[\s ]/g, "");
 function validate(values) {
   const errors = {};
   const maxYear = new Date().getFullYear() + 1;
-  if (!values.ownerId) {
+  if (values.chooseOwner && !values.ownerId) {
     errors.ownerId = "Оберіть власника авто.";
   }
   if (!values.brand.trim()) {
@@ -44,8 +44,9 @@ function validate(values) {
   return errors;
 }
 
-// Форма додавання (car = null) або зміни авто
-export default function CarForm({ car, users, onClose, onSaved }) {
+// Форма додавання (car = null) або зміни авто.
+// canChooseOwner — лише адміністратор обирає власника; користувач додає авто собі (backend перевіряє так само).
+export default function CarForm({ car, users, canChooseOwner = false, onClose, onSaved }) {
   const isEdit = car != null;
   const [values, setValues] = useState(() => ({
     // Якщо власник один — обираємо його одразу
@@ -74,7 +75,7 @@ export default function CarForm({ car, users, onClose, onSaved }) {
 
   async function submit(event) {
     event.preventDefault();
-    const found = validate(values);
+    const found = validate({ ...values, chooseOwner: canChooseOwner });
     setErrors(found);
     if (Object.keys(found).length > 0) {
       requestAnimationFrame(() => formRef.current?.querySelector('[aria-invalid="true"]')?.focus());
@@ -84,7 +85,8 @@ export default function CarForm({ car, users, onClose, onSaved }) {
     setSaving(true);
     setServerError(null);
     const data = {
-      owner_id: Number(values.ownerId),
+      // Користувач власника не обирає — backend запише авто на нього
+      owner_id: canChooseOwner ? Number(values.ownerId) : null,
       brand: values.brand.trim(),
       model: values.model.trim(),
       year: Number(values.year.trim()),
@@ -117,23 +119,27 @@ export default function CarForm({ car, users, onClose, onSaved }) {
   return (
     <Modal title={isEdit ? "Змінити авто" : "Нове авто"} onClose={close}>
       <form ref={formRef} className="form" onSubmit={submit} noValidate>
-        <div className="field">
-          <label htmlFor={`${uid}-ownerId`}>Власник</label>
-          <select {...fieldProps("ownerId")} value={values.ownerId} onChange={(e) => change("ownerId", e.target.value)}>
-            <option value="">— оберіть —</option>
-            {users.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.name}
-              </option>
-            ))}
-          </select>
-          {fieldError("ownerId")}
-          <p className="field-hint">
-            {ownerChanged
-              ? "Авто разом з усіма операціями перейде до нового власника."
-              : "Власник бачитиме це авто в Telegram-боті."}
-          </p>
-        </div>
+        {canChooseOwner ? (
+          <div className="field">
+            <label htmlFor={`${uid}-ownerId`}>Власник</label>
+            <select {...fieldProps("ownerId")} value={values.ownerId} onChange={(e) => change("ownerId", e.target.value)}>
+              <option value="">— оберіть —</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.name}
+                </option>
+              ))}
+            </select>
+            {fieldError("ownerId")}
+            <p className="field-hint">
+              {ownerChanged
+                ? "Авто разом з усіма операціями перейде до нового власника."
+                : "Власник бачитиме це авто в Telegram-боті."}
+            </p>
+          </div>
+        ) : (
+          !isEdit && <p className="field-hint">Авто з'явиться і у вашому Telegram-боті.</p>
+        )}
 
         <div className="form-row">
           <div className="field">

@@ -18,7 +18,7 @@ from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message,
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from dotenv import load_dotenv
 
-from app import ai, ai_actions, chat, crud, db, photos, rules, services
+from app import ai, ai_actions, chat, crud, db, photos, rules, services, web_login
 from app.crud import CarSummary
 from app.errors import AppError, ConflictError, RateUnavailableError, ValidationError
 from app.models import EXPENSE, INCOME, SALE_CATEGORY, Car, Category, Transaction
@@ -333,6 +333,60 @@ async def get_db_user(session, tg_user: TgUser):
     return await crud.get_or_create_user(
         session, tg_user.id, tg_user.username, tg_user.first_name
     )
+
+
+# ---------- Вхід на сайт через бота (app/web_login.py) ----------
+
+
+class LoginCb(CallbackData, prefix="login"):
+    """Кнопки запиту на вхід на сайт. action: ok — підтвердити, no — «Це не я»."""
+
+    action: str
+    request_id: int
+
+
+@dp.message(CommandStart(deep_link=True, magic=F.args.startswith(web_login.START_PREFIX)))
+async def cmd_start_login(message: Message, command: CommandObject, state: FSMContext) -> None:
+    """Сайт відкрив посилання t.me/<бот>?start=login_<секрет> — питаємо, чи це справді ви."""
+    await state.clear()
+    tg = message.from_user
+    try:
+        request_id, code = await web_login.open_request(
+            command.args[len(web_login.START_PREFIX):], tg.id, tg.username, tg.first_name
+        )
+    except web_login.LoginError as error:
+        await message.answer(f"🔑 {error.message}", reply_markup=main_menu())
+        return
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text="✅ Підтвердити вхід", callback_data=LoginCb(action="ok", request_id=request_id))
+    keyboard.button(text="❌ Це не я", callback_data=LoginCb(action="no", request_id=request_id))
+    keyboard.adjust(1)
+    await message.answer(
+        "🔑 Вхід на сайт Car Finance\n\n"
+        f"Код перевірки: {code}\n\n"
+        "Підтверджуйте, лише якщо ви щойно натиснули «Увійти через Telegram» на сайті й бачите там "
+        "цей самий код. Код інший або ви нічого не натискали — це чужа спроба увійти під вашим "
+        "акаунтом: натисніть «Це не я».",
+        reply_markup=keyboard.as_markup(),
+    )
+
+
+@dp.callback_query(LoginCb.filter())
+async def login_button(callback: CallbackQuery, callback_data: LoginCb) -> None:
+    confirm = callback_data.action == "ok"
+    try:
+        await web_login.decide(callback_data.request_id, callback.from_user.id, confirm)
+    except web_login.LoginError as error:
+        await safe_edit(callback.message, f"🔑 {error.message}")
+        await callback.answer()
+        return
+    await safe_edit(
+        callback.message,
+        "✅ Вхід підтверджено — поверніться на сайт, він відкриється сам."
+        if confirm
+        else "❌ Вхід відхилено — на сайт ніхто не увійшов.",
+    )
+    await callback.answer()
 
 
 # ---------- Загальні команди ----------

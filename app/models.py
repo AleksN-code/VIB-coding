@@ -20,6 +20,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -199,7 +200,7 @@ class AiAction(Base):
     # Зміна операції: як вона виглядала до зміни
     previous: Mapped[dict | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(String(12), server_default="pending")
-    # Хто: 'web' — адмінка (user_id порожнє), 'bot' — користувач бота user_id
+    # Хто: 'web' — сайт, 'bot' — бот; user_id — користувач (порожнє — адміністратор сайту)
     source: Mapped[str] = mapped_column(String(8))
     user_id: Mapped[int | None] = mapped_column(BigInteger)
     # Без зовнішніх ключів: журнал має пережити видалення авто чи операції
@@ -232,3 +233,35 @@ class CarPhoto(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class LoginRequest(Base):
+    """Запит на вхід на сайт через Telegram-бота (міграція 0008).
+
+    Сайт створює запит → людина відкриває посилання в боті → бот питає «Підтвердити вхід?»
+    → сайт (лише той браузер, що створив запит) отримує сесію. Самі секрети тут не зберігаються —
+    лише їхні SHA-256: з бази не можна дістати посилання чи «квиток» браузера.
+    """
+
+    __tablename__ = "login_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "status in ('pending', 'confirmed', 'rejected', 'used')", name="ck_login_requests_status"
+        ),
+        UniqueConstraint("token_hash", name="uq_login_requests_token_hash"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # SHA-256 секрету з посилання t.me/<бот>?start=login_<секрет>
+    token_hash: Mapped[str] = mapped_column(String(64))
+    # SHA-256 секрету браузера (cookie HttpOnly): сесію отримає лише браузер, що створив запит
+    browser_hash: Mapped[str] = mapped_column(String(64))
+    # Код перевірки: однаковий на сайті й у боті — людина бачить, що підтверджує саме свій вхід
+    check_code: Mapped[str] = mapped_column(String(8))
+    # pending → confirmed / rejected; confirmed → used, коли браузер отримав сесію
+    status: Mapped[str] = mapped_column(String(12), server_default="pending")
+    # Хто відкрив посилання в боті; підтвердити може лише він
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
