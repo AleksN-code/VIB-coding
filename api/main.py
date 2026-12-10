@@ -77,7 +77,11 @@ async def lifespan(app: FastAPI):
     db.setup_engine(database_url)
     await db.check_db()
     # Пароль і адміністратори — лише з .env; без пароля вхід закрито для всіх
-    auth.configure(os.getenv("ADMIN_PASSWORD"), os.getenv("ADMIN_TELEGRAM_IDS"))
+    auth.configure(
+        os.getenv("ADMIN_PASSWORD"),
+        os.getenv("ADMIN_TELEGRAM_IDS"),
+        min_length=auth.PRODUCTION_MIN_PASSWORD_LENGTH if PRODUCTION else auth.MIN_PASSWORD_LENGTH,
+    )
     # На хостингу бот працює в цьому ж процесі: Telegram надсилає оновлення на сайт (webhook).
     # Локально бот — окремий контейнер (polling), тут нічого не вмикаємо.
     app.state.telegram = await telegram_webhook.start() if PRODUCTION else None
