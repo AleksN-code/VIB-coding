@@ -32,7 +32,10 @@
 - LLM як функція продукту: AI-аналіз операцій через Gemini API зі структурованою відповіддю — [AI-аналіз](#ai-аналіз-gemini);
 - AI-чат з пам'яттю (LangGraph) і безпечними tools — [AI-чат](#ai-чат-з-памяттю-langgraph), [AI_ASSISTANT_NOTES.md](AI_ASSISTANT_NOTES.md);
 - контрольовані дії AI: AI пропонує → користувач підтверджує → backend виконує; чернетки, перевірки, журнал дій — [Дії AI](#дії-ai-пропозиції-з-підтвердженням), [AI_ACTIONS_NOTES.md](AI_ACTIONS_NOTES.md);
-- вхід на сайт через Telegram для кожного користувача й ролі (користувач / адміністратор) — перший крок до публікації на Render — [Вхід на сайт](#вхід-на-сайт-через-telegram).
+- вхід на сайт через Telegram для кожного користувача й ролі (користувач / адміністратор) — [Вхід на сайт](#вхід-на-сайт-через-telegram);
+- розгортання на Render: сайт, API і бот в інтернеті з HTTPS — [Розгортання на Render](#розгортання-на-render), [docs/deploy.md](docs/deploy.md).
+
+**Сайт в інтернеті:** https://car-finance-dccw.onrender.com (безкоштовний Render — після 15 хвилин без запитів перше відкриття чекає до хвилини).
 
 **Презентація проєкту** — [docs/presentation.md](docs/presentation.md): задача, користувачі, сценарій, блоки, AI, дані, безпека, розгортання, складнощі й плани — коротко на одній сторінці.
 
@@ -87,19 +90,23 @@ Telegram-бот на [aiogram 3](https://docs.aiogram.dev/) для обліку 
 | `api/auth.py` | сесія в cookie, ролі (користувач / адміністратор), запасний вхід паролем `ADMIN_PASSWORD` |
 | `app/web_login.py` | вхід на сайт через Telegram-бота: запит, код перевірки, підтвердження в боті |
 | `api/car_images.py` | фото моделі авто з Вікіпедії |
+| `api/render_app.py` | сайт на Render: той самий API + зібраний React з одного сервера, заголовки безпеки |
+| `app/telegram_webhook.py` | бот на Render через webhook; команди `status` / `off` |
 | `frontend/` | web-адмінка: React + Vite (`src/App.jsx` — сторінка, `TransactionForm.jsx` і `CarForm.jsx` — форми, `AiAnalysis.jsx` — AI-аналіз, `AiChat.jsx` — AI-чат, `api.js` — запити до backend) |
 | `alembic.ini`, `migrations/` | міграції бази (Alembic): кожна зміна структури — окремий файл |
 | `requirements.txt` | Python-залежності: `aiogram`, `SQLAlchemy`, `psycopg`, `alembic`, `fastapi`, `uvicorn`, `google-genai`, `langgraph` та ін. |
 | `.env` | справжні `BOT_TOKEN`, `DATABASE_URL`, `ADMIN_PASSWORD` і `GEMINI_API_KEY`, тільки локально (не потрапляє в Git) |
 | `.env.example` | приклад змінних без справжніх значень |
 | `.gitignore` | файли, які не повинні потрапити в Git |
-| `Dockerfile` | правила створення Docker image |
+| `Dockerfile` | правила створення Docker image для роботи на ПК (бот, API, міграції) |
+| `Dockerfile.render` | образ для Render: Node збирає React, Python запускає міграції й сервер на `$PORT` |
 | `docker-compose.yml` | сервіси `migrate`, `bot`, `api`, `frontend` у режимі розробки і `secrets-scan` |
 | `.dockerignore` | файли, які не передаються в Docker під час збирання образу (зокрема `.env`) |
 | `DEBUG.md` | опис помилок, які траплялися в проєкті, і як їх виправити |
 | `docs/architecture.md` | блоки продукту, як працюють `/start`, запис витрати й адмінка |
 | `docs/database.md` | таблиці, поля і зв'язки бази, схема з dbdiagram |
 | `docs/security.md` | секрети проєкту, `.env` і `.env.example`, що робити при витоку |
+| `docs/deploy.md` | розгортання на Render: архітектура, змінні, команда запуску, health, типові помилки, обмеження Free |
 | `docs/ideas.md` | ідеї на майбутнє: що покращити в продукті, з пріоритетом і обсягом |
 | `docs/presentation.md` | презентація проєкту: коротко про продукт, архітектуру, AI, безпеку, складнощі й плани |
 
@@ -126,6 +133,8 @@ Telegram-бот на [aiogram 3](https://docs.aiogram.dev/) для обліку 
    BOT_USERNAME=<ім'я бота без @>
    ```
 
+   Якщо в значенні є символ `$`, візьміть його в одинарні лапки: `ADMIN_PASSWORD='...'` — інакше Docker Compose прийме `$...` за іншу змінну й зіпсує значення.
+
    Свій Telegram id покаже, наприклад, бот @userinfobot. `ADMIN_TELEGRAM_IDS` і `BOT_USERNAME` — не секрети, але й не для публічних документів.
 
 Токен, рядок підключення, пароль адмінки і ключ Gemini — секрети. `.env` вже додано в `.gitignore`: не комітьте його і не публікуйте ці значення. Детальніше — [docs/security.md](docs/security.md).
@@ -133,6 +142,8 @@ Telegram-бот на [aiogram 3](https://docs.aiogram.dev/) для обліку 
 Таблиці в базі й категорії створюють міграції Alembic: у Docker вони запускаються автоматично перед ботом і API (сервіс `migrate`).
 
 > Не запускайте одночасно локальну та Docker-версію бота: два процеси з одним `BOT_TOKEN` конфліктують.
+>
+> Бот уже працює на Render (webhook) — тому бот на ПК не стартує й пише в лог чому. Повернути його на ПК: `docker compose run --rm bot python -m app.telegram_webhook off` → `docker compose restart bot`. Див. [docs/deploy.md](docs/deploy.md#бот-на-render).
 
 ### 2. Встановити залежності (для локального запуску)
 
@@ -463,13 +474,13 @@ React-форма → Backend API → перевірка → SQLAlchemy → Neon 
 - сесію отримує лише браузер, що почав вхід (його секрет — у cookie `HttpOnly`, а не в посиланні): хто перехопив посилання, той не увійде;
 - посилання діє 5 хвилин, спрацьовує один раз і відкривається лише в одному акаунті Telegram;
 - у базі (`login_requests`) — лише SHA-256 секретів;
-- не більше 10 спроб входу за хвилину з однієї адреси;
+- не більше 10 спроб входу за хвилину з однієї адреси (і 120 загалом — на Render);
 - чуже авто, операція, фото, аналіз чи дія AI — `404`, як неіснуючі; власника авто користувач змінити не може (`422`);
 - хто адміністратор, backend перевіряє на кожному запиті за `.env`: прибрали id і перезапустили API — прав уже немає.
 
 **Запасний вхід** — «Увійти за паролем адміністратора» (`ADMIN_PASSWORD`, як раніше): після 5 невдалих спроб за хвилину вхід блокується. З пароля ж береться ключ підпису всіх сесій: змінили `ADMIN_PASSWORD` у `.env` → `docker compose up -d` — усі сесії недійсні.
 
-Сайт, як і раніше, доступний лише на цьому ПК (`127.0.0.1`); публікація на Render — наступний крок. Деталі — [docs/security.md](docs/security.md#вхід-на-сайт-через-telegram-і-ролі).
+Локально сайт доступний лише на цьому ПК (`127.0.0.1`); в інтернеті — на Render через HTTPS, і там пароль адмінки має бути щонайменше 16 символів ([Розгортання на Render](#розгортання-на-render)). Деталі — [docs/security.md](docs/security.md#вхід-на-сайт-через-telegram-і-ролі).
 
 ### Що перевірено перед комітом
 
@@ -725,6 +736,24 @@ React / бот → POST /api/ai/chat {message, thread_id} → LangGraph: Gemini 
 | живий Gemini | перепитує суму й валюту; «на кожне авто» — картки лише непроданих авто; загальна сума — питання «кожному чи порівну»; «видали мийки» — рівно потрібні картки |
 | сайт і бот | картки, «Змінити», «Підтвердити всі», «Замінено» для старих карток — перевірено вручну |
 
+## Розгортання на Render
+
+Сайт, API і бот працюють в інтернеті як один Web Service: **https://car-finance-dccw.onrender.com**. Повний опис — [docs/deploy.md](docs/deploy.md).
+
+- `Dockerfile.render`: Node збирає React → Python запускає `alembic upgrade head` і `uvicorn api.render_app:app --host 0.0.0.0 --port $PORT`;
+- FastAPI віддає і `/api/...`, і сторінку React — одна адреса, cookie працюють як локально;
+- бот отримує повідомлення через webhook (Telegram сам надсилає їх на сайт), бо безкоштовний Render «засинає»;
+- секрети — у Render → Environment (ті самі назви, що в `.env.example`) плюс `APP_ENV=production`;
+- health check: `/api/health` (перевіряє й Neon);
+- деплой — автоматично після merge у `main`; який commit працює — Render → Events.
+
+Перевірити образ для Render на ПК:
+
+```powershell
+docker build -f Dockerfile.render -t car-finance-render .
+docker run --rm -p 127.0.0.1:10000:10000 --env-file .env -e PORT=10000 car-finance-render
+```
+
 ## Debug / Troubleshooting
 
 Спершу подивіться логи — бот пише в них старт і кожну команду:
@@ -778,6 +807,10 @@ docker compose logs -f bot
 | у боті картка «🔁 Замінено новою пропозицією» | AI запропонував нові дії в цій розмові — стара чернетка скасована, діють нові картки |
 | `docker compose build`: «additional privileges requested: pass --allow=fs.read» | зібрати образ через `docker build`, див. [DEBUG.md](DEBUG.md), розділ 13 |
 | адмінка раптом показує екран входу | сесія закінчилась (12 годин) або змінено пароль — увійти знову |
+| бот на ПК не стартує: «Бот уже працює на сервері через webhook» | так задумано: бот працює на Render. Повернути на ПК — `python -m app.telegram_webhook off`, див. [docs/deploy.md](docs/deploy.md#бот-на-render) |
+| пароль адмінки працює на Render, а на ПК — «Неправильний пароль» | у паролі є `$` — у `.env` взяти значення в одинарні лапки, `docker compose up -d api`; див. [DEBUG.md](DEBUG.md), розділ 19 |
+| сайт на Render відкривається до хвилини | безкоштовний Render «спить» після 15 хвилин без запитів — це нормально |
+| інші помилки на Render (збирання, порт, health check) | таблиця типових помилок — [docs/deploy.md](docs/deploy.md#типові-помилки) |
 | кнопка в боті нічого не робить або «Ця кнопка вже не діє» | повідомлення застаріле — відкрити «📋 Мої авто» ще раз, див. [DEBUG.md](DEBUG.md), розділ 10 |
 
 Детальний опис помилок, які траплялися в проєкті, з повідомленнями та поясненнями — у [DEBUG.md](DEBUG.md).

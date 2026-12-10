@@ -31,6 +31,8 @@ logger = logging.getLogger("api.auth")
 COOKIE_NAME = "admin_session"
 SESSION_SECONDS = 12 * 60 * 60  # сесія діє 12 годин
 MIN_PASSWORD_LENGTH = 8
+# На сервері в інтернеті (APP_ENV=production) — довший: з пароля береться ключ підпису сесій
+PRODUCTION_MIN_PASSWORD_LENGTH = 16
 
 # Захист від підбору: не більше MAX_FAILED невдалих спроб за FAILED_WINDOW секунд
 MAX_FAILED = 5
@@ -76,17 +78,20 @@ def parse_admin_ids(text: str | None) -> frozenset[int]:
     return frozenset(ids)
 
 
-def configure(password: str | None, admin_ids: str | None = None) -> None:
+def configure(password: str | None, admin_ids: str | None = None, min_length: int = MIN_PASSWORD_LENGTH) -> None:
     """Читає налаштування під час старту API. Без пароля чи з закоротким вхід закрито для всіх:
-    пароль потрібен і для підпису сесій входу через Telegram."""
+    пароль потрібен і для підпису сесій входу через Telegram.
+
+    min_length: на сервері в інтернеті — PRODUCTION_MIN_PASSWORD_LENGTH. Будь-хто з користувачів бота
+    отримує підписану сесію і може на своєму комп'ютері перебирати паролі, щоб знайти ключ підпису, —
+    короткий пароль так знаходять за секунди, а з ним і вхід адміністратора.
+    """
     global _password, _problem, _admin_ids
     _password, _problem = None, None
     if not password:
         _problem = "Пароль адмінки не задано: додайте ADMIN_PASSWORD у файл .env і перезапустіть API."
-    elif len(password) < MIN_PASSWORD_LENGTH:
-        _problem = (
-            f"Пароль адмінки в .env закороткий: потрібно щонайменше {MIN_PASSWORD_LENGTH} символів."
-        )
+    elif len(password) < min_length:
+        _problem = f"Пароль адмінки (ADMIN_PASSWORD) закороткий: потрібно щонайменше {min_length} символів."
     else:
         _password = password
     _admin_ids = parse_admin_ids(admin_ids)
