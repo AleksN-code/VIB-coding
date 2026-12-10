@@ -18,7 +18,7 @@ from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message,
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from dotenv import load_dotenv
 
-from app import ai, chat, crud, db, photos, rules, services
+from app import ai, ai_actions, chat, crud, db, photos, rules, services
 from app.crud import CarSummary
 from app.errors import AppError, ConflictError, RateUnavailableError, ValidationError
 from app.models import EXPENSE, INCOME, SALE_CATEGORY, Car, Category, Transaction
@@ -364,9 +364,11 @@ async def cmd_help(message: Message, state: FSMContext) -> None:
         f"6. Змінити чи видалити авто: {BTN_CARS} → авто → «✏️ Змінити авто» або «🗑 Видалити авто».\n"
         f"7. AI-аналіз (Gemini): {BTN_CARS} → авто → «🤖 AI-аналіз» або «🤖 AI-аналіз усіх авто» — "
         "висновок, основні витрати, ризики й поради.\n"
-        "8. Чат з AI: під AI-аналізом — «💬 Чат з AI». Питайте звичайними повідомленнями: "
-        "«Які найбільші витрати?», «А за листопад?». AI пам'ятає попередні питання розмови й "
-        "лише читає дані — змінити чи видалити нічого не може.\n\n"
+        f"8. Чат з AI: {BTN_CARS} → авто → «💬 Чат з AI» (або «💬 Чат з AI про всі авто»). Питайте "
+        "звичайними повідомленнями: «Які найбільші витрати?», «А за листопад?». AI пам'ятає попередні "
+        "питання розмови. Може запропонувати нову витрату чи зміну витрати («Додай витрату 1500 грн "
+        "на мийку») — запис лише після вашого «✅ Підтвердити». Може запропонувати й видалити витрату — "
+        "кожну окремо, після вашого «🗑 Видалити». Продаж і авто AI не чіпає.\n\n"
         "Суму можна вводити в гривнях або доларах — друга валюта рахується "
         "за офіційним курсом НБУ на дату операції.\n\n"
         "Скасувати будь-яку дію — /cancel",
@@ -744,6 +746,13 @@ class TxCb(CallbackData, prefix="tx"):
     value: str | None = None
 
 
+class ActCb(CallbackData, prefix="act"):
+    """Кнопки картки дії, яку запропонував AI-чат. action: ok — підтвердити, no — скасувати."""
+
+    action: str
+    action_id: int
+
+
 class EditTxForm(StatesGroup):
     """Зміна операції: бот чекає нове значення текстом."""
 
@@ -821,6 +830,7 @@ async def cars_overview(tg_user: TgUser):
         label = f"🚗 {car_title(car)}" + (" · ✅ продано" if summary.sold else "")
         keyboard.button(text=label, callback_data=CarCb(action="show", car_id=car.id))
     keyboard.button(text="🤖 AI-аналіз усіх авто", callback_data=CarCb(action="aiall"))
+    keyboard.button(text="💬 Чат з AI про всі авто", callback_data=CarCb(action="chatall"))
     keyboard.adjust(1)
     cards = [car_card(car, summary) for car, summary in zip(cars, summaries)]
     text = (
@@ -844,11 +854,12 @@ async def car_view(tg_user: TgUser, car_id: int):
     keyboard = InlineKeyboardBuilder()
     keyboard.button(text=f"📄 Операції ({count})", callback_data=CarCb(action="ops", car_id=car.id))
     keyboard.button(text="🤖 AI-аналіз", callback_data=CarCb(action="ai", car_id=car.id))
+    keyboard.button(text="💬 Чат з AI", callback_data=CarCb(action="chat", car_id=car.id))
     keyboard.button(text="📷 Фото авто", callback_data=CarCb(action="photo", car_id=car.id))
     keyboard.button(text="✏️ Змінити авто", callback_data=CarCb(action="edit", car_id=car.id))
     keyboard.button(text="🗑 Видалити авто", callback_data=CarCb(action="del", car_id=car.id))
     keyboard.button(text="⬅️ Усі авто", callback_data=CarCb(action="list"))
-    keyboard.adjust(2, 1, 2, 1)
+    keyboard.adjust(2, 2, 2, 1)
     return car_card(car, summary), keyboard.as_markup()
 
 
@@ -1582,9 +1593,10 @@ async def ai_run_button(callback: CallbackQuery, callback_data: CarCb, state: FS
 
 # --- Чат з AI (Gemini + LangGraph) ---
 #
-# Та сама спільна логіка, що й на сайті (app/chat.py): пам'ять розмови за thread_id, tools лише
-# читають. У боті — лише авто цього користувача. Поки чат відкритий, кожне текстове повідомлення —
-# питання до AI; кнопки меню й команди працюють як завжди (і закривають чат).
+# Та сама спільна логіка, що й на сайті (app/chat.py): пам'ять розмови за thread_id, tools читають,
+# а змінити AI може лише через пропозицію — картку з кнопками «✅ Підтвердити» / «❌ Скасувати»
+# (app/ai_actions.py). У боті — лише авто цього користувача. Поки чат відкритий, кожне текстове
+# повідомлення — питання до AI; кнопки меню й команди працюють як завжди (і закривають чат).
 
 
 class ChatForm(StatesGroup):
@@ -1594,10 +1606,16 @@ class ChatForm(StatesGroup):
 
 
 CHAT_EXAMPLES = {
-    "car": "• Які найбільші витрати?\n• Скільки витрачено за категоріями?\n• Які є ризики?",
-    "all": "• Проаналізуй витрати за цей місяць\n• Яке авто обійшлося найдорожче?\n• А тепер покажи тільки ризики",
+    "car": (
+        "• Які найбільші витрати?\n• Скільки витрачено за категоріями?\n• Які є ризики?\n"
+        "• Додай витрату 1500 грн на мийку"
+    ),
+    "all": (
+        "• Проаналізуй витрати за цей місяць\n• Яке авто обійшлося найдорожче?\n• А тепер покажи тільки ризики\n"
+        "• Зміни суму останнього ремонту BMW на 2000 грн"
+    ),
 }
-CHAT_CLOSED = "Чат уже завершено. Відкрийте його знову під AI-аналізом — «💬 Чат з AI»."
+CHAT_CLOSED = f"Чат уже завершено. Відкрийте його знову: {BTN_CARS} → авто → «💬 Чат з AI»."
 
 
 def chat_markup():
@@ -1632,7 +1650,9 @@ async def chat_start_button(callback: CallbackQuery, callback_data: CarCb, state
     await callback.message.answer(
         f"💬 Чат з AI · {title}\n\n"
         f"Пишіть питання звичайним повідомленням, наприклад:\n{CHAT_EXAMPLES['all' if car_id is None else 'car']}\n\n"
-        "Я пам'ятаю попередні питання цієї розмови. Лише читаю дані — змінити чи видалити нічого не можу. "
+        "Я пам'ятаю попередні питання цієї розмови. Можу запропонувати нову витрату чи зміну витрати — "
+        "запишу її лише після вашого «✅ Підтвердити». Видалити витрату — теж лише після вашого "
+        "«🗑 Видалити». Продаж і авто не чіпаю. "
         "Назви авто, суми, категорії й описи операцій надсилаються в Google Gemini; VIN та імена — ні.",
         reply_markup=chat_markup(),
     )
@@ -1668,10 +1688,247 @@ async def chat_message(message: Message, state: FSMContext) -> None:
     )
     if still_same:
         await state.update_data(chat_thread=reply.thread_id)
+    if reply.actions:
+        await show_actions(message, pending, reply.actions, state, now, save=still_same)
+        return
     text = reply.answer
     if reply.new_thread and data.get("chat_thread"):
         text = "ℹ️ Попередню розмову забуто (бот перезапускався) — почали нову.\n\n" + text
     await safe_edit(pending, text, chat_markup())
+
+
+# --- Дія, запропонована AI: людина підтверджує → backend виконує ---
+
+ACTION_STATUS = {
+    ai_actions.CONFIRMED: "✅ Підтверджено",
+    ai_actions.CANCELLED: "❌ Скасовано — нічого не записано",
+    ai_actions.FAILED: "⚠️ Не виконано",
+    ai_actions.EXPIRED: "⌛ Час на підтвердження минув — нічого не записано",
+}
+
+
+def is_delete(view: ai_actions.ActionView) -> bool:
+    return view.action_type == ai_actions.DELETE_TRANSACTION
+
+
+def action_card_text(view: ai_actions.ActionView, status_line: str | None = None) -> str:
+    """Картка дії: що саме буде записано чи видалено. Внизу — статус (після рішення) або підказка."""
+    header = "🗑 Запропоновано видалення" if is_delete(view) else "📝 Запропонована дія"
+    text = f"{header}\n\n{ai_actions.card_text(view)}\n\n"
+    if status_line is not None:
+        return text + status_line
+    minutes = int(ai_actions.ACTION_TTL.total_seconds() // 60)
+    if is_delete(view):
+        return text + (
+            "Нічого ще не видалено. Видалення не можна відкотити — перевірте дані "
+            f"й натисніть «🗑 Видалити» протягом {minutes} хв."
+        )
+    return text + (
+        f"Нічого ще не записано. Перевірте дані й підтвердіть протягом {minutes} хв.\n"
+        "Щоб виправити — напишіть у чат, наприклад «ні, 100 $» чи «дата 05.12»: "
+        "AI підготує нову картку замість цієї."
+    )
+
+
+def card_head(card: str) -> str:
+    """Картка без нижнього абзацу (підказки чи статусу) — щоб дописати новий статус."""
+    return card.rsplit("\n\n", 1)[0]
+
+
+def decision_status(view: ai_actions.ActionView) -> tuple[str, int | None]:
+    """Рядок статусу після рішення і номер створеної/зміненої операції (для «Відкрити операцію»)."""
+    status = ACTION_STATUS.get(view.status, view.status)
+    if view.status == ai_actions.CONFIRMED:
+        # Видалену операцію відкрити вже не можна
+        return f"{status} — {view.result}.", None if is_delete(view) else view.transaction_id
+    if view.status == ai_actions.FAILED:
+        return f"{status}: {view.error}", None
+    return status, None
+
+
+def action_markup(
+    action_id: int | None = None, tx_id: int | None = None, with_chat: bool = True, delete: bool = False
+):
+    """Кнопки картки дії: рішення (поки чернетка чекає) або «Відкрити операцію» (після підтвердження),
+    а під ними — кнопки чату, щоб розмову можна було продовжити з цього ж повідомлення."""
+    keyboard = InlineKeyboardBuilder()
+    rows = []
+    if action_id is not None:
+        keyboard.button(
+            text="🗑 Видалити" if delete else "✅ Підтвердити", callback_data=ActCb(action="ok", action_id=action_id)
+        )
+        keyboard.button(
+            text="❌ Не видаляти" if delete else "❌ Скасувати", callback_data=ActCb(action="no", action_id=action_id)
+        )
+        rows.append(2)
+    if tx_id is not None:
+        keyboard.button(text="📄 Відкрити операцію", callback_data=TxCb(action="show", tx_id=tx_id))
+        rows.append(1)
+    if with_chat:
+        keyboard.button(text="🆕 Нова розмова", callback_data=CarCb(action="chatnew"))
+        keyboard.button(text="✖️ Завершити чат", callback_data=CarCb(action="chatend"))
+        rows.append(2)
+    keyboard.adjust(*rows)
+    return keyboard.as_markup() if rows else None
+
+
+def all_markup(count: int):
+    """Під кількома картками: вирішити всі разом (кожна дія однаково виконується й записується окремо)."""
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text=f"✅ Підтвердити всі ({count})", callback_data=ActCb(action="all", action_id=0))
+    keyboard.button(text="❌ Скасувати всі", callback_data=ActCb(action="none", action_id=0))
+    keyboard.button(text="🆕 Нова розмова", callback_data=CarCb(action="chatnew"))
+    keyboard.button(text="✖️ Завершити чат", callback_data=CarCb(action="chatend"))
+    keyboard.adjust(2, 2)
+    return keyboard.as_markup()
+
+
+async def edit_by_id(bot: Bot, chat_id: int, message_id: int, text: str, markup=None) -> None:
+    try:
+        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=markup)
+    except TelegramBadRequest:
+        pass  # повідомлення вже змінено чи видалено — не страшно
+
+
+async def show_actions(
+    message: Message, pending: Message, actions: list, state: FSMContext, data: dict, save: bool
+) -> None:
+    """AI запропонував дії: картки з точними даними з backend (текст AI переказував би те саме).
+
+    Одна дія — одна картка з кнопками. Кілька (витрата на кожне авто) — картка на кожну і внизу
+    «Підтвердити всі» / «Скасувати всі». Без «✅ Підтвердити» нічого не записано.
+    Видалення в «Підтвердити всі» не входять: кожне — лише кнопкою «🗑 Видалити» на своїй картці.
+    Картки попередньої пропозиції backend уже скасував — позначаємо їх «Замінено».
+    """
+    for old in (data.get("chat_cards") or {}).values():
+        await edit_by_id(message.bot, message.chat.id, old["msg"], f"{old['head']}\n\n{REPLACED}")
+    if data.get("chat_cards_all"):
+        await edit_by_id(message.bot, message.chat.id, data["chat_cards_all"], REPLACED)
+
+    cards, all_msg = {}, None
+    if len(actions) == 1:
+        view = actions[0]
+        card = action_card_text(view)
+        await safe_edit(pending, card, action_markup(view.action_id, delete=is_delete(view)))
+        cards[str(view.action_id)] = {"msg": pending.message_id, "head": card_head(card), "delete": is_delete(view)}
+    else:
+        await safe_edit(pending, f"📝 AI пропонує кілька дій ({len(actions)}) — по картці на кожну. Перевірте їх:")
+        for view in actions:
+            card = action_card_text(view)
+            sent = await message.answer(
+                card, reply_markup=action_markup(view.action_id, with_chat=False, delete=is_delete(view))
+            )
+            cards[str(view.action_id)] = {"msg": sent.message_id, "head": card_head(card), "delete": is_delete(view)}
+        batch = sum(1 for view in actions if not is_delete(view))
+        deletes = len(actions) - batch
+        if batch >= 2:
+            text = (
+                f"Нічого ще не записано. Підтвердьте кожну картку окремо або всі {batch} разом "
+                "(кожна операція однаково перевіряється й записується окремо)."
+            )
+            if deletes:
+                text += f" Видалення ({deletes}) — лише окремо, кнопкою «🗑 Видалити» на картці."
+            summary = await message.answer(text, reply_markup=all_markup(batch))
+        else:
+            summary = await message.answer(
+                "Нічого ще не виконано. Видалення підтверджуються лише по одному — натисніть «🗑 Видалити» "
+                "на кожній картці, яку справді треба видалити.",
+                reply_markup=chat_markup(),
+            )
+        all_msg = summary.message_id
+    if save:
+        await state.update_data(chat_cards=cards, chat_cards_all=all_msg)
+
+
+REPLACED = "🔁 Замінено новою пропозицією — нічого не записано."
+
+
+@dp.callback_query(ActCb.filter(F.action.in_({"ok", "no"})))
+async def action_decision_button(callback: CallbackQuery, callback_data: ActCb, state: FSMContext) -> None:
+    """«✅ Підтвердити» / «❌ Скасувати» під карткою дії. Працює й після завершення чату (поки не минув строк)."""
+    confirm = callback_data.action == "ok"
+    head = card_head(callback.message.text or "")
+    data = await state.get_data()
+    cards = dict(data.get("chat_cards") or {})
+    single = len(cards) <= 1  # одна картка — з кнопками чату; кілька — кнопки чату внизу
+    # Рішення по цій картці прийнято — наступна пропозиція її вже не «замінює»
+    card = cards.pop(str(callback_data.action_id), None)
+    delete = bool(card and card.get("delete")) or callback.message.text.startswith("🗑")
+    if card is not None:
+        await state.update_data(chat_cards=cards)
+        if data.get("chat_cards_all") and not any(not c.get("delete") for c in cards.values()):
+            # Звичайних карток не лишилось — кнопки «всі» більше не потрібні
+            note = "Усі пропозиції вирішено." if not cards else "Лишились видалення — кожне підтвердьте на картці."
+            await edit_by_id(callback.bot, callback.message.chat.id, data["chat_cards_all"], note, chat_markup())
+            await state.update_data(chat_cards_all=None)
+    # Кнопки прибираємо одразу — друге натискання під час виконання неможливе
+    doing = ("Видаляю…" if delete else "Записую…") if confirm else "Скасовую…"
+    await safe_edit(callback.message, f"{head}\n\n⏳ {doing}")
+    await callback.answer()
+    try:
+        view = await chat.decide_action(
+            callback_data.action_id,
+            confirm,
+            owner_id=await db_user_id(callback.from_user),
+            client=f"tg:{callback.from_user.id}",
+        )
+    except AppError as error:  # уже підтверджено / скасовано / застаріла / чужа
+        await safe_edit(callback.message, f"{head}\n\n⚠️ {error.message}", action_markup(with_chat=single))
+        return
+    except Exception:
+        logger.exception("Дія AI у боті: несподівана помилка")
+        await safe_edit(
+            callback.message, f"{head}\n\n⚠️ Не вдалося виконати. Спробуйте ще раз.",
+            action_markup(callback_data.action_id, with_chat=single, delete=delete),
+        )
+        return
+
+    status, tx_id = decision_status(view)
+    await safe_edit(callback.message, action_card_text(view, status), action_markup(tx_id=tx_id, with_chat=single))
+
+
+@dp.callback_query(ActCb.filter(F.action.in_({"all", "none"})))
+async def action_all_button(callback: CallbackQuery, callback_data: ActCb, state: FSMContext) -> None:
+    """«Підтвердити всі» / «Скасувати всі»: те саме, що натиснути кнопку на кожній картці по черзі.
+    Кожна дія перевіряється й записується окремо: одна не вдалася — інші однаково виконуються.
+    Видалення сюди не входять — їх людина підтверджує лише окремо на картці."""
+    confirm = callback_data.action == "all"
+    data = await state.get_data()
+    all_cards = data.get("chat_cards") or {}
+    cards = {key: card for key, card in all_cards.items() if not card.get("delete")}
+    deletes = {key: card for key, card in all_cards.items() if card.get("delete")}
+    if not cards or data.get("chat_cards_all") != callback.message.message_id:
+        await callback.answer("Ці пропозиції вже вирішено або замінено.", show_alert=True)
+        await safe_edit(callback.message, "Ці пропозиції вже вирішено або замінено.", chat_markup())
+        return
+    await state.update_data(chat_cards=deletes, chat_cards_all=None)
+    await safe_edit(callback.message, f"⏳ {'Записую' if confirm else 'Скасовую'} {len(cards)}…")
+    await callback.answer()
+
+    owner_id = await db_user_id(callback.from_user)
+    done = 0
+    for key, card in cards.items():
+        await edit_by_id(callback.bot, callback.message.chat.id, card["msg"], f"{card['head']}\n\n⏳ …")
+        try:
+            view = await chat.decide_action(int(key), confirm, owner_id=owner_id, client=f"tg:{callback.from_user.id}")
+            status, tx_id = decision_status(view)
+            text, markup = action_card_text(view, status), action_markup(tx_id=tx_id, with_chat=False)
+            done += view.status in (ai_actions.CONFIRMED, ai_actions.CANCELLED)
+        except AppError as error:
+            text, markup = f"{card['head']}\n\n⚠️ {error.message}", None
+        except Exception:
+            logger.exception("Дія AI у боті: несподівана помилка")
+            text, markup = f"{card['head']}\n\n⚠️ Не вдалося виконати.", None
+        await edit_by_id(callback.bot, callback.message.chat.id, card["msg"], text, markup)
+
+    total = len(cards)
+    if confirm:
+        summary = f"✅ Підтверджено {done} з {total}." + ("" if done == total else " Причини — на картках вище.")
+    else:
+        summary = f"❌ Скасовано {done} з {total} — нічого не записано."
+    if deletes:
+        summary += f" Видалення ({len(deletes)}) — окремо на картках."
+    await safe_edit(callback.message, summary, chat_markup())
 
 
 @dp.message(ChatForm.chatting, ~F.text)
@@ -1686,7 +1943,7 @@ async def chat_new_button(callback: CallbackQuery, state: FSMContext) -> None:
         return
     data = await state.get_data()
     await chat.forget(data.get("chat_thread"), owner_id=await db_user_id(callback.from_user))
-    await state.update_data(chat_thread=None)
+    await state.update_data(chat_thread=None, chat_cards=None, chat_cards_all=None)
     await callback.message.answer(
         f"🆕 Нова розмова · {data.get('chat_title')}\n\nПопередні питання я вже не пам'ятаю — пишіть нове питання.",
         reply_markup=chat_markup(),
@@ -1704,7 +1961,7 @@ async def chat_end_button(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
         pass  # кнопки вже прибрано або повідомлення застаре — не страшно
-    await callback.message.answer("✖️ Чат з AI завершено. Відкрити знову — під AI-аналізом, «💬 Чат з AI».")
+    await callback.message.answer(f"✖️ Чат з AI завершено. Відкрити знову — {BTN_CARS} → авто → «💬 Чат з AI».")
     await callback.answer()
 
 
@@ -1967,7 +2224,7 @@ async def unknown_message(message: Message) -> None:
     """Усе, що не підійшло жодному обробнику вище: бот не мовчить, а підказує."""
     await message.answer(
         f"🤔 Не зрозумів повідомлення.\n\n{COMMANDS_TEXT}\n\n"
-        f"Питання до AI — у чаті: {BTN_CARS} → 🤖 AI-аналіз → «💬 Чат з AI».",
+        f"Питання до AI — у чаті: {BTN_CARS} → авто → «💬 Чат з AI».",
         reply_markup=main_menu(),
     )
 

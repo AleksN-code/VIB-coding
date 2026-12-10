@@ -13,11 +13,11 @@
 
 ![Схема бази в dbdiagram](../images/dbdiagram.png)
 
-Скріншот зроблено до появи таблиці `ai_analyses` (міграція `0004`) — повна актуальна схема в блоці [DBML](#схема-в-коді-dbml) нижче.
+Скріншот зроблено до появи таблиць `ai_analyses`, `car_photos` і `ai_actions` (міграції `0004`–`0007`) — повна актуальна схема в блоці [DBML](#схема-в-коді-dbml) нижче.
 
 ## Таблиці
 
-Шість таблиць: чотири основні, `ai_analyses` для збережених AI-аналізів і `car_photos` для фото авто. Майже в усіх є:
+Сім таблиць: чотири основні, `ai_analyses` для збережених AI-аналізів, `ai_actions` для дій AI-чату й `car_photos` для фото авто. Майже в усіх є:
 
 - `id` — унікальний номер запису, база призначає його сама;
 - `created_at` — дата й час створення запису з часовим поясом, база ставить його сама.
@@ -135,6 +135,34 @@
 - Індекси: `(car_id, created_at DESC)` — останній аналіз авто; `(scope, user_id, created_at DESC)` — останній аналіз усіх авто.
 - `jsonb`, а не окремі колонки: структура відповіді AI може розвиватися (нові поля), а читається вона завжди цілим документом.
 
+### ai_actions — дії AI-чату: чернетки й журнал
+
+AI-чат не змінює операції сам: він створює тут **чернетку** дії (`pending`), а людина підтверджує чи скасовує її кнопкою на картці. Підтверджену дію backend виконує звичайною логікою (`app/services.py`) і записує результат сюди ж. Тому таблиця — водночас і чернетки, і журнал дій (audit log). Детально — [AI_ACTIONS_NOTES.md](../AI_ACTIONS_NOTES.md).
+
+| Поле | Тип | Обов'язкове | Опис |
+|---|---|---|---|
+| `id` | bigint | так | номер дії — його показує картка й передають кнопки |
+| `thread_id` | varchar(64) | так | розмова AI-чату, у якій запропоновано дію |
+| `action_type` | varchar(32) | так | `create_expense` — нова витрата, `update_transaction` — зміна витрати, `delete_transaction` — видалення витрати |
+| `payload` | jsonb | так | дані дії — рівно ті поля, які отримає `app/services.py`: авто, категорія, дата, сума, валюта, опис; для зміни — ще й номер операції, для видалення — лише номер операції |
+| `previous` | jsonb | ні | для зміни й видалення: якою операція була на момент пропозиції. Перед виконанням backend порівнює з нею операцію в базі; для видаленої операції тут лишаються її повні дані |
+| `status` | varchar(12) | так | `pending` → `confirmed` / `cancelled` / `failed` / `expired` |
+| `source` | varchar(8) | так | `web` — адмінка, `bot` — Telegram-бот: підтвердити можна лише там, де запропоновано |
+| `user_id` | bigint | ні | користувач бота, з яким розмовляв AI; для адмінки — порожнє |
+| `car_id` | bigint | ні | авто дії — для пошуку в журналі |
+| `transaction_id` | bigint | ні | операція: яку змінюють чи видаляють, або створена після підтвердження |
+| `warning` | text | ні | попередження на картці: авто вже продано, можливий дубль |
+| `result` | text | ні | що зроблено: «створено операцію #N», «нічого не записано», «змінено вручну → дія #N» |
+| `error` | text | ні | чому не виконано (`failed`, `expired`) |
+| `created_at` | timestamptz | так | коли AI запропонував |
+| `expires_at` | timestamptz | так | до коли можна підтвердити: `created_at` + 30 хв |
+| `decided_at` | timestamptz | ні | коли людина вирішила (чи коли чернетка застаріла) |
+
+- `CHECK`: дозволені лише ці три `action_type`, п'ять `status` і два `source` — іншу дію база не прийме, навіть якщо в коді буде помилка.
+- **Без зовнішніх ключів** на `cars`, `transactions` і `users` — свідомо: журнал має пережити видалення авто чи операції. Номери в ньому — «що було на момент дії».
+- Індекси: `(thread_id, status)` — чернетки розмови, які треба замінити новою пропозицією; `(created_at DESC)` — журнал, останні спершу.
+- Записи не видаляються: застарілі чернетки лише переходять у `expired`.
+
 ## Зв'язки між таблицями
 
 | Зв'язок | Тип | Що означає |
@@ -166,6 +194,8 @@
 | `0003_transactions_car_index` | індекс `ix_transactions_car_date (car_id, operation_date DESC, id DESC)`: фільтр і сторінки операцій авто рахуються в SQL швидко, без перегляду всієї таблиці |
 | `0004_ai_analyses` | таблиця `ai_analyses` для збережених AI-аналізів (Gemini) |
 | `0005_car_mileage_photo` | `cars.mileage` (пробіг, км) і таблиця `car_photos` для головного фото авто |
+| `0006_ai_actions` | таблиця `ai_actions` — чернетки й журнал дій AI-чату (нова витрата, зміна витрати) |
+| `0007_ai_actions_delete` | новий тип дії `delete_transaction` — видалення витрати з підтвердженням. Відкат спершу прибирає такі записи, бо старе правило `CHECK` їх не дозволяє |
 
 Команди (у Docker):
 
@@ -280,5 +310,31 @@ Table ai_analyses {
   }
 
   Note: 'Збережені AI-аналізи (Gemini): показується останній'
+}
+
+Table ai_actions {
+  id bigint [pk, increment]
+  thread_id varchar(64) [not null, note: 'розмова AI-чату']
+  action_type varchar(32) [not null, note: 'create_expense | update_transaction | delete_transaction']
+  payload jsonb [not null, note: 'рівно ті поля, які отримає app/services.py']
+  previous jsonb [note: 'операція на момент пропозиції (зміна, видалення)']
+  status varchar(12) [not null, default: 'pending', note: 'pending | confirmed | cancelled | failed | expired']
+  source varchar(8) [not null, note: 'web | bot']
+  user_id bigint [note: 'користувач бота; без FK — журнал переживає видалення']
+  car_id bigint [note: 'без FK']
+  transaction_id bigint [note: 'без FK']
+  warning text
+  result text
+  error text
+  created_at timestamptz [not null, default: `now()`]
+  expires_at timestamptz [not null, note: 'created_at + 30 хв']
+  decided_at timestamptz
+
+  indexes {
+    (thread_id, status) [name: 'ix_ai_actions_thread_status']
+    created_at [name: 'ix_ai_actions_created', note: 'DESC']
+  }
+
+  Note: 'Дії AI-чату: чернетки (pending) і журнал рішень'
 }
 ```

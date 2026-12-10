@@ -4,9 +4,10 @@
 нижче з простими параметрами (період, авто, кількість), а backend виконує готовий SELECT через
 SQLAlchemy. Суми, кількості й частки рахує база, а не модель.
 
-Інструментів для запису (додати, змінити, видалити) немає взагалі — тому модель не може змінити
-дані, навіть якщо її про це попросять чи «підкажуть» текстом в описі операції. Ще й транзакція
-кожного tool — READ ONLY: навіть помилковий запис база не виконала б.
+Ці tools лише читають: транзакція кожного — READ ONLY, тож навіть помилковий запис база не
+виконала б. Змінити дані модель не може й через «підказку» в описі операції: дії (нова витрата,
+зміна витрати) — в app/ai_actions.py, і там модель лише пропонує чернетку, а записує backend
+після кнопки «Підтвердити». Видалення й масових змін немає взагалі.
 
 Межі розмови (чиї авто, яке авто) задає backend у config розмови (app/chat.py), а не модель:
 у боті — лише авто цього користувача, у чаті під авто — лише це авто.
@@ -37,6 +38,9 @@ logger = logging.getLogger(__name__)
 # Найбільше витрат, які можна отримати одним get_top_expenses
 MAX_TOP_EXPENSES = 10
 DEFAULT_TOP_EXPENSES = 5
+# Скільки операцій з номерами повертає find_transactions
+MAX_FOUND = 20
+DEFAULT_FOUND = 10
 
 
 class ToolInputError(Exception):
@@ -320,6 +324,58 @@ async def _top_expenses(
     return result
 
 
+async def _find_transactions(
+    session,
+    config: RunnableConfig,
+    date_from=None,
+    date_to=None,
+    category=None,
+    limit=DEFAULT_FOUND,
+    car_id=None,
+    text=None,
+) -> dict:
+    start, end = _period(date_from, date_to)
+    car = await _car(session, config, car_id)
+    limit = max(1, min(limit or DEFAULT_FOUND, MAX_FOUND))
+
+    def operations(columns):
+        stmt = _scoped(
+            select(*columns).select_from(Transaction).join(Category, Category.id == Transaction.category_id),
+            config, car, start, end,
+        )
+        if category:
+            stmt = stmt.where(func.lower(Category.name).startswith(category.strip().lower()))
+        if text and text.strip():
+            # Слово з опису — як текст, а не як шаблон: %, _ і \ в ньому нічого не означають
+            stmt = stmt.where(Transaction.description.icontains(text.strip(), autoescape=True))
+        return stmt
+
+    rows = (
+        await session.execute(
+            operations([Transaction, Category, Car])
+            .order_by(Transaction.operation_date.desc(), Transaction.id.desc())
+            .limit(limit)
+        )
+    ).all()
+    total = await session.scalar(operations([func.count(Transaction.id)]))
+
+    items = []
+    for t, cat, c in rows:
+        item = {"transaction_id": t.id, "date": t.operation_date.isoformat()}
+        if car is None:
+            item["car"] = _title(c)
+        # Сума так, як її ввели (amount + currency), — саме її змінює propose_update_transaction
+        item.update(type="продаж" if cat.type == INCOME else "витрата", category=cat.name,
+                    amount=float(t.amount), currency=t.currency)
+        if t.description:
+            item["description"] = one_line(t.description)
+        items.append(item)
+    result = {**_about(car, start, end), "shown": f"{len(items)} з {total}", "operations": items}
+    if not items:
+        result["note"] = "Таких операцій немає."
+    return result
+
+
 # ---------- Tools: опис для моделі + виклик запиту ----------
 #
 # Docstring і описи параметрів (Annotated) — це те, що модель бачить про tool:
@@ -376,5 +432,25 @@ async def get_top_expenses(
     )
 
 
-# Усе, що доступно моделі. Тільки читання — інструментів для запису немає.
-TOOLS = [list_cars, get_transactions_summary, get_category_totals, get_top_expenses]
+@tool
+async def find_transactions(
+    date_from: DateFrom = None,
+    date_to: DateTo = None,
+    category: Annotated[str | None, "Лише ця категорія (назва або її початок). Не передавай — усі."] = None,
+    limit: Annotated[int, f"Скільки операцій показати: від 1 до {MAX_FOUND}."] = DEFAULT_FOUND,
+    car_id: CarId = None,
+    text: Annotated[str | None, "Лише операції, в описі яких є це слово (наприклад «мийк»). Не передавай — усі."] = None,
+    *,
+    config: RunnableConfig,
+) -> str:
+    """Операції з номерами (transaction_id), нові спершу: дата, авто, тип, категорія, сума й валюта, як їх
+    ввели, опис. Виклич, щоб знайти номер операції, яку користувач хоче змінити чи видалити."""
+    return await _run(
+        "find_transactions", config, _find_transactions,
+        date_from=date_from, date_to=date_to, category=category, limit=limit, car_id=car_id, text=text,
+    )
+
+
+# Tools, які лише читають. Дії (запропонувати витрату чи зміну) — в app/ai_actions.py:
+# вони теж нічого не записують в операції, а лише створюють чернетку для підтвердження людиною.
+TOOLS = [list_cars, get_transactions_summary, get_category_totals, get_top_expenses, find_transactions]

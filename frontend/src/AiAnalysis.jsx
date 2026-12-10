@@ -9,7 +9,8 @@ import { CATEGORY_ICON, Icon } from "./icons.jsx";
 // React -> FastAPI -> Neon -> Gemini -> structured JSON -> ці картки.
 // Під час відкриття сторінки читаємо лише збережений аналіз (GET, без Gemini).
 // Новий аналіз запускає тільки кнопка; поки він виконується, кнопка заблокована.
-// Кнопка «Чат» відкриває під аналізом AI-чат про ці ж авто (AiChat.jsx).
+// Кнопка «Чат» відкриває під аналізом AI-чат про ці ж авто (AiChat.jsx); onDataChanged — AI-дію
+// підтверджено, операції змінились: App оновлює таблицю, картки авто й підсумки.
 
 const RISK_LEVEL = {
   high: { label: "Високий", className: "risk-high" },
@@ -27,7 +28,7 @@ const formatDateTime = (iso) =>
     minute: "2-digit",
   });
 
-export default function AiAnalysis({ carId = null, title, chatTitle, reloadKey, collapsible = false }) {
+export default function AiAnalysis({ carId = null, title, chatTitle, reloadKey, collapsible = false, onDataChanged }) {
   const [analysis, setAnalysis] = useState(null);
   const [loaded, setLoaded] = useState(false);
   const [running, setRunning] = useState(false);
@@ -219,7 +220,7 @@ export default function AiAnalysis({ carId = null, title, chatTitle, reloadKey, 
         </div>
       )}
 
-      {chatOpen && <AiChat carId={carId} title={chatTitle} autoFocus={chatFocus} />}
+      {chatOpen && <AiChat carId={carId} title={chatTitle} autoFocus={chatFocus} onDataChanged={onDataChanged} />}
     </section>
   );
 }

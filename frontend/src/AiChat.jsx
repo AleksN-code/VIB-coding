@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState } from "react";
-import { sendChatMessage } from "./api.js";
+import { Fragment, useEffect, useRef, useState } from "react";
+import AiActionCard from "./AiActionCard.jsx";
+import { cancelAiAction, confirmAiAction, sendChatMessage } from "./api.js";
 import { Icon } from "./icons.jsx";
 
-// AI-чат під AI-аналізом: питання про витрати, категорії, періоди.
+// AI-чат під AI-аналізом: питання про витрати, категорії, періоди — і пропозиції змін.
 //
 // React → POST /api/ai/chat { message, thread_id, car_id } → FastAPI → LangGraph:
-//   Gemini + tools, які лише читають з Neon → { answer, thread_id }.
+//   Gemini + tools, які читають з Neon → { answer, thread_id }.
+// Якщо AI запропонував дію (нова витрата, зміна витрати), відповідь має action — чернетку.
+// Тоді замість тексту показуємо картку AiActionCard: записує backend лише після «Підтвердити».
 // thread_id видає backend на першому повідомленні; з ним наступні питання продовжують розмову
 // (пам'ять розмови — на backend). React тримає thread_id та історію в sessionStorage вкладки:
 // перемкнули авто чи оновили сторінку — розмова на місці; закрили вкладку чи вийшли — її немає.
@@ -16,7 +19,7 @@ const MAX_CHARS = 1000; // як на backend (app/chat.py)
 const MAX_SAVED_MESSAGES = 60;
 
 const SUGGESTIONS = {
-  car: ["Які найбільші витрати?", "Скільки витрачено за категоріями?", "Які є ризики?"],
+  car: ["Які найбільші витрати?", "Скільки витрачено за категоріями?", "Які є ризики?", "Додай витрату 1500 грн на мийку"],
   all: ["Проаналізуй витрати за цей місяць", "Яке авто обійшлося найдорожче?", "Які найбільші витрати?"],
 };
 
@@ -44,8 +47,12 @@ export function clearSavedChats() {
     .forEach((key) => sessionStorage.removeItem(key));
 }
 
-export default function AiChat({ carId = null, title, autoFocus = false }) {
-  const [chat, setChat] = useState(() => loadChat(carId)); // { threadId, messages: [{ role, text }] }
+// AI запропонував нову дію — попередня чернетка на backend уже скасована; позначаємо її картку
+const REPLACED = { status: "cancelled", result: "замінено новою пропозицією" };
+
+export default function AiChat({ carId = null, title, autoFocus = false, onDataChanged }) {
+  // { threadId, messages: [{ role: "user" | "assistant" | "note", text } | { role: "action", action }] }
+  const [chat, setChat] = useState(() => loadChat(carId));
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState(null);
@@ -80,14 +87,24 @@ export default function AiChat({ carId = null, title, autoFocus = false }) {
       const reply = await sendChatMessage({ message, threadId: sentThread, carId });
       // Надсилали thread_id, а backend почав нову розмову — його пам'ять стерлася (перезапуск API)
       const forgotten = reply.new_thread && sentThread != null;
+      const actions = reply.actions ?? [];
+      const batch = Date.now(); // картки однієї відповіді — для «Підтвердити всі»
       setChat((c) => ({
         threadId: reply.thread_id,
         messages: [
-          ...c.messages,
+          ...(actions.length
+            ? c.messages.map((m) =>
+                m.role === "action" && m.action.status === "pending" ? { ...m, action: { ...m.action, ...REPLACED } } : m,
+              )
+            : c.messages),
           ...(forgotten
             ? [{ role: "note", text: "Сервер перезапускався, і AI забув попередні питання — це нова розмова." }]
             : []),
-          { role: "assistant", text: reply.answer },
+          // Пропозиції дій — картки з точними даними з backend (текст AI переказував би те саме);
+          // кілька — коли витрату пропонують на кожне з кількох авто
+          ...(actions.length
+            ? actions.map((action) => ({ role: "action", action, batch }))
+            : [{ role: "assistant", text: reply.answer }]),
         ],
       }));
     } catch (err) {
@@ -107,6 +124,45 @@ export default function AiChat({ carId = null, title, autoFocus = false }) {
       event.preventDefault();
       send();
     }
+  }
+
+  // Картка дії змінилась: рішення людини або нова чернетка після «Змінити»
+  function updateAction(actionId, view) {
+    setChat((c) => ({
+      ...c,
+      messages: c.messages.map((m) =>
+        m.role === "action" && m.action.action_id === actionId ? { ...m, action: view } : m,
+      ),
+    }));
+  }
+
+  // «Підтвердити всі» / «Скасувати всі»: те саме, що натиснути кнопку на кожній картці по черзі.
+  // Кожна дія перевіряється й записується окремо: одна не вдалася — інші однаково виконуються.
+  const [batchBusy, setBatchBusy] = useState(null); // null | номер batch, який зараз виконується
+
+  async function decideAll(batch, confirm) {
+    if (batchBusy != null) return;
+    setBatchBusy(batch);
+    const ids = chat.messages
+      .filter((m) => m.role === "action" && m.batch === batch && m.action.status === "pending" && !isDelete(m))
+      .map((m) => m.action.action_id);
+    let confirmed = 0;
+    for (const id of ids) {
+      try {
+        const view = await (confirm ? confirmAiAction(id) : cancelAiAction(id));
+        updateAction(id, view);
+        if (view.status === "confirmed") confirmed += 1;
+      } catch (err) {
+        // уже вирішено чи застаріла — показуємо причину на картці, решту виконуємо далі
+        updateAction(id, { ...actionById(id), status: "failed", error: err.message });
+      }
+    }
+    setBatchBusy(null);
+    if (confirmed) onDataChanged?.(`AI-дії підтверджено: записано ${confirmed} з ${ids.length}.`);
+  }
+
+  function actionById(id) {
+    return chat.messages.find((m) => m.role === "action" && m.action.action_id === id)?.action;
   }
 
   function startOver() {
@@ -152,11 +208,32 @@ export default function AiChat({ carId = null, title, autoFocus = false }) {
             </div>
           </div>
         )}
-        {chat.messages.map((m, i) => (
-          <div key={i} className={`chat-msg chat-${m.role}`}>
-            {m.text}
-          </div>
-        ))}
+        {chat.messages.map((m, i) =>
+          m.role === "action" ? (
+            <Fragment key={i}>
+              <AiActionCard
+                action={m.action}
+                locked={batchBusy != null && batchBusy === m.batch}
+                onChange={(view) => updateAction(m.action.action_id, view)}
+                // Операцію записано — оновити таблицю, картки авто й підсумки
+                onConfirmed={(view) => onDataChanged?.(`AI-дію підтверджено: ${view.result}.`)}
+              />
+              {/* Після останньої картки відповіді з кількома діями — вирішити всі разом */}
+              {chat.messages[i + 1]?.batch !== m.batch && (
+                <BatchButtons
+                  messages={chat.messages.filter((x) => x.role === "action" && x.batch === m.batch && !isDelete(x))}
+                  busy={batchBusy === m.batch}
+                  disabled={batchBusy != null}
+                  onDecide={(confirm) => decideAll(m.batch, confirm)}
+                />
+              )}
+            </Fragment>
+          ) : (
+            <div key={i} className={`chat-msg chat-${m.role}`}>
+              {m.text}
+            </div>
+          ),
+        )}
         {sending && (
           <div className="chat-msg chat-assistant chat-typing" role="status">
             AI думає…
@@ -194,9 +271,36 @@ export default function AiChat({ carId = null, title, autoFocus = false }) {
         </button>
       </form>
       <p className="muted chat-hint">
-        AI лише читає дані — змінити чи видалити нічого не може. Пам'ятає останні 6 питань розмови. У Google Gemini
-        надсилаються назви авто, суми, категорії й описи операцій; VIN та імена власників — ні.
+        AI може запропонувати нову витрату, зміну чи видалення витрати — виконується лише після вашої кнопки на картці.
+        Продаж і авто AI не чіпає. Пам'ятає останні 6 питань розмови. У Google Gemini надсилаються назви авто, суми,
+        категорії й описи операцій; VIN та імена власників — ні.
       </p>
     </div>
   );
+}
+
+// Під картками однієї відповіді з кількома діями: «Підтвердити всі» / «Скасувати всі»
+function BatchButtons({ messages, busy, disabled, onDecide }) {
+  const pending = messages.filter((m) => m.action.status === "pending").length;
+  if (messages.length < 2 || pending < 2) return null;
+  return (
+    <div className="action-batch">
+      <span className="muted">Нічого ще не записано. Кожну картку можна вирішити окремо або всі {pending} разом:</span>
+      <div className="action-buttons">
+        <button type="button" className="button button-primary button-small" disabled={disabled} onClick={() => onDecide(true)}>
+          <Icon name={busy ? "sparkles" : "check"} className={busy ? "spin" : ""} />
+          {busy ? "Виконую…" : `Підтвердити всі (${pending})`}
+        </button>
+        <button type="button" className="button button-ghost button-small" disabled={disabled} onClick={() => onDecide(false)}>
+          <Icon name="close" />
+          Скасувати всі
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// Видалення в «Підтвердити всі» не входять — кожне людина підтверджує окремо на картці
+function isDelete(message) {
+  return message.action.action_type === "delete_transaction";
 }

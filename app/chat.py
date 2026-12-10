@@ -12,7 +12,8 @@
 (постійна пам'ять у базі, PostgresSaver, — у docs/ideas.md).
 
 Межі:
-- tools лише читають (app/chat_tools.py) — інструментів для запису немає;
+- tools читають (app/chat_tools.py); action tools (app/ai_actions.py) лише пропонують нову витрату
+  чи зміну витрати — чернетку, яку виконує backend після кнопки «Підтвердити» (decide_action);
 - модель бачить лише MAX_TURNS останніх обмінів — токени не ростуть без кінця;
 - одна розмова — один запит за раз (409); не більше RATE_LIMIT повідомлень за хвилину (429);
 - у логи — tools, параметри, thread_id, модель і токени, але не текст повідомлень.
@@ -21,12 +22,13 @@
 """
 
 import asyncio
+import json
 import logging
 import os
 import time
 import uuid
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import aiohttp
 import httpx
@@ -40,8 +42,9 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from pydantic import BaseModel, Field
 
-from app import ai, crud, db, prompts
-from app.chat_tools import TOOLS
+from app import ai, ai_actions, crud, db, prompts
+from app.ai_actions import ACTION_TOOLS, PROPOSE_TOOL_NAMES, ActionView
+from app.chat_tools import TOOLS as READ_TOOLS
 from app.errors import (
     AiBadResponseError,
     AiBusyError,
@@ -59,8 +62,9 @@ logger = logging.getLogger(__name__)
 MAX_MESSAGE_CHARS = 1000
 # Пам'ять для моделі: стільки останніх обмінів (питання + відповідь) вона бачить разом з новим питанням
 MAX_TURNS = 6
-# Скільки разів за одну відповідь модель може звернутися до tools; далі — відповідає з тим, що має
-MAX_TOOL_ROUNDS = 3
+# Скільки разів за одну відповідь модель може звернутися до tools; далі — відповідає з тим, що має.
+# 4: для зміни операції буває потрібно list_cars → find_transactions → propose_update_transaction
+MAX_TOOL_ROUNDS = 4
 # Довжина відповіді: звичайна — 100–300 токенів
 MAX_OUTPUT_TOKENS = 800
 MAX_ANSWER_CHARS = 3500  # з запасом до ліміту Telegram (4096)
@@ -76,6 +80,9 @@ RECURSION_LIMIT = 2 * MAX_TOOL_ROUNDS + 4
 # Мережеві збої (таймаут, обрив з'єднання) — пробуємо наступну модель
 NETWORK_ERRORS = (TimeoutError, httpx.HTTPError, aiohttp.ClientError)
 
+# Усе, що доступно моделі: читання + пропозиції дій (без видалення, продажу й масових змін)
+TOOLS = [*READ_TOOLS, *ACTION_TOOLS]
+
 
 class ChatReply(BaseModel):
     answer: str = Field(description="Відповідь AI українською")
@@ -87,6 +94,13 @@ class ChatReply(BaseModel):
         )
     )
     model: str = Field(description="Модель Gemini, яка відповіла (основна чи запасна)")
+    actions: list[ActionView] = Field(
+        default_factory=list,
+        description=(
+            "Запропоновані дії (чернетки) — по картці з кнопками «Підтвердити» / «Скасувати» на кожну. "
+            "Кілька — коли витрату пропонують на кожне з кількох авто"
+        ),
+    )
 
 
 # ---------- Запит до Gemini ----------
@@ -259,6 +273,9 @@ class _Thread:
     owner_id: int | None
     car_id: int | None
     last_used: float
+    # Рішення людини щодо пропозицій AI (підтвердила / скасувала) — модель побачить їх
+    # на початку наступного повідомлення
+    notes: list[str] = field(default_factory=list)
 
 
 _threads: dict[str, _Thread] = {}
@@ -363,6 +380,11 @@ async def ask(
             thread_id = str(uuid.uuid4())
             _threads[thread_id] = _Thread(owner_id, car_id, time.monotonic())
 
+        # Що людина вирішила щодо пропозицій AI після попередньої відповіді — на початок повідомлення
+        thread = _threads[thread_id]
+        content = "\n".join([*thread.notes, text])
+        thread.notes.clear()
+
         started = time.monotonic()
         config = {
             # thread_id — ключ пам'яті LangGraph; решту читають вузол agent і tools (межі розмови)
@@ -371,6 +393,7 @@ async def ask(
                 "owner_id": owner_id,
                 "car_id": car_id,
                 "car_title": car_title,
+                "client": client,  # хто пише — для журналу дій AI (web чи bot)
                 "deadline": started + ai.TOTAL_TIMEOUT_S,
             },
             "recursion_limit": RECURSION_LIMIT,
@@ -378,7 +401,7 @@ async def ask(
         try:
             state = await asyncio.wait_for(
                 # durability="exit": стан розмови зберігається раз за повідомлення, а не після кожного кроку
-                _graph.ainvoke({"messages": [HumanMessage(text)]}, config, durability="exit"),
+                _graph.ainvoke({"messages": [HumanMessage(content)]}, config, durability="exit"),
                 timeout=ai.TOTAL_TIMEOUT_S + 15,
             )
         except TimeoutError as error:
@@ -396,12 +419,76 @@ async def ask(
     reply = state["messages"][-1]
     answer = _answer_text(reply)
     model = reply.response_metadata.get("chat_model", "?")
-    tools_used = [m.name for m in _turns(state["messages"])[-1] if isinstance(m, ToolMessage)]
+    turn = _turns(state["messages"])[-1]
+    tools_used = [m.name for m in turn if isinstance(m, ToolMessage)]
+    # Які чернетки AI створив у цій відповіді — їхні номери повертають action tools
+    action_ids = [_action_id(m) for m in turn if isinstance(m, ToolMessage) and m.name in PROPOSE_TOOL_NAMES]
+    action_ids = [action_id for action_id in action_ids if action_id is not None]
+    actions: list[ActionView] = []
+    if action_ids:
+        # Нові пропозиції замінюють чернетки попередніх відповідей цієї розмови
+        await ai_actions.replace_older(thread_id, action_ids)
+        actions = await ai_actions.pending_views(action_ids)
     # Без тексту питання й відповіді — лише довжини
     logger.info(
         "AI-чат %s thread=%s car_id=%s: відповідь за %.1f с, модель %s, prompt %s, tools: %s; "
-        "питання %s симв., відповідь %s симв.",
+        "питання %s симв., відповідь %s симв.%s",
         client, thread_id, car_id, time.monotonic() - started, model, prompts.CHAT_PROMPT_VERSION,
         ", ".join(tools_used) or "—", len(text), len(answer),
+        f" Запропоновано дії: {', '.join(f'#{a.action_id}' for a in actions)}." if actions else "",
     )
-    return ChatReply(answer=answer, thread_id=thread_id, new_thread=new_thread, model=model)
+    return ChatReply(answer=answer, thread_id=thread_id, new_thread=new_thread, model=model, actions=actions)
+
+
+def _action_id(message: ToolMessage) -> int | None:
+    """Номер чернетки з результату action tool ({"action_id": …}); помилка — None."""
+    try:
+        return json.loads(message.text).get("action_id")
+    except (ValueError, AttributeError):
+        return None
+
+
+# ---------- Рішення людини щодо запропонованої дії ----------
+
+
+def _decision_note(view: ActionView) -> str:
+    """Примітка для моделі: чим закінчилась її пропозиція."""
+    what = f"дію #{view.action_id} ({view.title})"
+    if view.status == ai_actions.CONFIRMED:
+        return f"[Службова примітка: користувач натиснув «Підтвердити» — {what} виконано, {view.result}.]"
+    if view.status == ai_actions.CANCELLED:
+        return f"[Службова примітка: користувач натиснув «Скасувати» — {what} скасовано, нічого не записано.]"
+    return f"[Службова примітка: {what} не виконано — {view.error}]"
+
+
+async def decide_action(
+    action_id: int, confirm: bool, *, owner_id: int | None = None, client: str = "web"
+) -> ActionView:
+    """Людина натиснула «Підтвердити» чи «Скасувати». Виконує backend (app/ai_actions.py),
+    а розмова (якщо вона ще в пам'яті) отримує примітку з результатом — модель побачить її
+    на початку наступного повідомлення людини."""
+    source = "bot" if client.startswith("tg:") else "web"
+    decide = ai_actions.confirm if confirm else ai_actions.cancel
+    view = await decide(action_id, owner_id=owner_id, source=source)
+    _add_note(view.thread_id, _decision_note(view))
+    return view
+
+
+async def edit_action(action_id: int, *, owner_id: int | None = None, client: str = "web", **fields) -> ActionView:
+    """Людина виправила чернетку у формі «Змінити» (сайт): нова чернетка замість старої.
+    Модель дізнається про це з примітки — і на «а що там записано?» відповість з новими даними."""
+    source = "bot" if client.startswith("tg:") else "web"
+    view = await ai_actions.edit(action_id, owner_id=owner_id, source=source, **fields)
+    card = "; ".join(f"{item.label}: {item.value}" for item in view.items)
+    _add_note(
+        view.thread_id,
+        f"[Службова примітка: користувач вручну змінив чернетку #{action_id} — тепер це дія #{view.action_id} "
+        f"({card}); вона чекає на «Підтвердити».]",
+    )
+    return view
+
+
+def _add_note(thread_id: str, note: str) -> None:
+    thread = _threads.get(thread_id)
+    if thread is not None and note not in thread.notes:  # повторне «Скасувати» не дублює примітку
+        thread.notes.append(note)
