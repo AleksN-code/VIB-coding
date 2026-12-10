@@ -762,7 +762,7 @@ docker run --rm -p 127.0.0.1:10000:10000 --env-file .env -e PORT=10000 car-finan
 docker compose logs -f bot
 ```
 
-Бот працює, якщо в логах є `Run polling for bot @<ваш_бот>`. Статус `running` у `docker compose ps` ще нічого не гарантує: watcher може працювати, навіть коли бот упав.
+Бот на ПК працює, якщо в логах є `Run polling for bot @<ваш_бот>` (зараз бот працює на Render, тож на ПК він не стартує — див. [docs/deploy.md](docs/deploy.md#бот-на-render)). Статус `running` у `docker compose ps` ще нічого не гарантує: watcher може працювати, навіть коли бот упав.
 
 | Симптом | Що зробити |
 |---|---|
@@ -787,7 +787,7 @@ docker compose logs -f bot
 | вхід: «Вхід через Telegram не налаштовано…» | додати `BOT_USERNAME` (ім'я бота без @) у `.env`, потім `docker compose up -d api` |
 | бот: «Посилання для входу вже використане або застаріло» | посилання діє 5 хвилин і один раз — натиснути «Увійти через Telegram» на сайті ще раз |
 | бот: «Це посилання для входу вже відкрито в іншому акаунті Telegram» | посилання відкрили в іншому акаунті — почати вхід заново й відкрити посилання у своєму Telegram |
-| сайт чекає підтвердження, а бот мовчить | бот не запущений — `docker compose logs bot` (має бути `Run polling`) |
+| сайт чекає підтвердження, а бот мовчить | бот не відповідає — на Render: `docker compose run --rm bot python -m app.telegram_webhook status` і Render → Logs; якщо бот на ПК — `docker compose logs bot` (має бути `Run polling`) |
 | після входу через Telegram немає позначки «Адміністратор» | вашого Telegram id немає в `ADMIN_TELEGRAM_IDS` — додати в `.env`, `docker compose up -d api`, увійти знову |
 | після оновлення гілки сайт знову просить увійти | формат сесії змінився — увійти ще раз (через Telegram чи паролем) |
 | AI: «Моделі Gemini зараз перевантажені…» | сервери Google перевантажені — спробувати за кілька хвилин; див. [DEBUG.md](DEBUG.md), розділ 12 |
