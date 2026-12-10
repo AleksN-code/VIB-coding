@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import auth
 from api.car_images import find_car_image
-from app import ai, chat, db, photos, services
+from app import ai, ai_actions, chat, db, photos, services
 from app.errors import (
     AiBadResponseError,
     AiBusyError,
@@ -840,6 +840,58 @@ class ChatIn(BaseModel):
 )
 async def ai_chat(body: ChatIn) -> chat.ChatReply:
     return await chat.ask(body.message, body.thread_id, car_id=body.car_id, client="web")
+
+
+# ---------- Дії AI: AI пропонує → людина підтверджує → backend виконує ----------
+
+ActionId = Annotated[int, Path(description="Номер запропонованої дії (action_id з відповіді чату)")]
+
+ACTION_ERROR_RESPONSES = {
+    404: {"description": "Пропозицію не знайдено (або вона з бота, а не з адмінки)"},
+    409: {"description": "Дію вже підтверджено, скасовано, вона застаріла чи не виконалась"},
+}
+
+
+@app.post(
+    "/api/ai/actions/{action_id}/confirm",
+    response_model=ai_actions.ActionView,
+    summary="Підтвердити дію, запропоновану AI",
+    description=(
+        "Backend ще раз перевіряє чернетку (є, pending, не застаріла, дозволений тип, рівно потрібні поля) "
+        "і виконує її звичайною логікою (app/services.py): ті самі правила й курс НБУ, що й у формах. "
+        "Повторне підтвердження нічого не записує (409). Якщо виконати не вдалося — status = failed, "
+        "пояснення в error."
+    ),
+    responses=ACTION_ERROR_RESPONSES,
+)
+async def confirm_ai_action(action_id: ActionId) -> ai_actions.ActionView:
+    return await chat.decide_action(action_id, True, client="web")
+
+
+@app.post(
+    "/api/ai/actions/{action_id}/cancel",
+    response_model=ai_actions.ActionView,
+    summary="Скасувати дію, запропоновану AI",
+    description="Нічого не записується. Повторне скасування — без помилки.",
+    responses=ACTION_ERROR_RESPONSES,
+)
+async def cancel_ai_action(action_id: ActionId) -> ai_actions.ActionView:
+    return await chat.decide_action(action_id, False, client="web")
+
+
+@app.get(
+    "/api/ai/actions",
+    response_model=list[ai_actions.ActionView],
+    summary="Журнал дій AI (audit log)",
+    description=(
+        "Останні пропозиції AI з сайту й бота: що запропоновано, коли, хто вирішив і з яким результатом "
+        "(pending, confirmed, cancelled, failed, expired)."
+    ),
+)
+async def list_ai_actions(
+    limit: Annotated[int, Query(ge=1, le=200, description="Скільки останніх дій")] = 50,
+) -> list[ai_actions.ActionView]:
+    return await ai_actions.recent(limit)
 
 
 # ---------- Фото авто ----------

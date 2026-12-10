@@ -170,6 +170,46 @@ class AiAnalysis(Base):
     )
 
 
+class AiAction(Base):
+    """Дія, яку запропонував AI-чат, і журнал цих дій (міграція 0006).
+
+    AI створює лише чернетку (status = pending). Операцію записує backend через
+    app/services.py, коли людина натисне «Підтвердити» (app/ai_actions.py).
+    """
+
+    __tablename__ = "ai_actions"
+    __table_args__ = (
+        CheckConstraint("action_type in ('create_expense', 'update_transaction')", name="ck_ai_actions_type"),
+        CheckConstraint(
+            "status in ('pending', 'confirmed', 'cancelled', 'failed', 'expired')", name="ck_ai_actions_status"
+        ),
+        CheckConstraint("source in ('web', 'bot')", name="ck_ai_actions_source"),
+        Index("ix_ai_actions_thread_status", "thread_id", "status"),
+        Index("ix_ai_actions_created", text("created_at DESC")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    thread_id: Mapped[str] = mapped_column(String(64))
+    action_type: Mapped[str] = mapped_column(String(32))
+    # Дані дії — рівно ті поля, які отримає app/services.py
+    payload: Mapped[dict] = mapped_column(JSONB)
+    # Зміна операції: як вона виглядала до зміни
+    previous: Mapped[dict | None] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(String(12), server_default="pending")
+    # Хто: 'web' — адмінка (user_id порожнє), 'bot' — користувач бота user_id
+    source: Mapped[str] = mapped_column(String(8))
+    user_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Без зовнішніх ключів: журнал має пережити видалення авто чи операції
+    car_id: Mapped[int | None] = mapped_column(BigInteger)
+    transaction_id: Mapped[int | None] = mapped_column(BigInteger)
+    warning: Mapped[str | None] = mapped_column(Text)
+    result: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class CarPhoto(Base):
     """Головне фото авто (одне на авто): стиснуте JPEG без службових даних (EXIF, геолокація).
 
