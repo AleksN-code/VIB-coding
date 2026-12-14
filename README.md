@@ -93,7 +93,7 @@ Telegram-бот на [aiogram 3](https://docs.aiogram.dev/) для обліку 
 | `api/car_images.py` | фото моделі авто з Вікіпедії |
 | `api/render_app.py` | сайт на Render: той самий API + зібраний React з одного сервера, заголовки безпеки |
 | `app/telegram_webhook.py` | бот на Render через webhook; команди `status` / `off` |
-| `frontend/` | web-адмінка: React + Vite (`src/App.jsx` — сторінка, `TransactionForm.jsx` і `CarForm.jsx` — форми, `AiAnalysis.jsx` — AI-аналіз, `AiChat.jsx` — AI-чат, `api.js` — запити до backend) |
+| `frontend/` | web-адмінка: React + Vite (`src/App.jsx` — сторінка, `TransactionForm.jsx` і `CarForm.jsx` — форми, `AiAnalysis.jsx` — AI-аналіз, `AiChat.jsx` — AI-чат, `api.js` — запити до backend; `public/` — іконка сайту) |
 | `alembic.ini`, `migrations/` | міграції бази (Alembic): кожна зміна структури — окремий файл |
 | `requirements.txt` | Python-залежності: `aiogram`, `SQLAlchemy`, `psycopg`, `alembic`, `fastapi`, `uvicorn`, `google-genai`, `langgraph` та ін. |
 | `.env` | справжні `BOT_TOKEN`, `DATABASE_URL`, `ADMIN_PASSWORD` і `GEMINI_API_KEY`, тільки локально (не потрапляє в Git) |
@@ -826,6 +826,8 @@ docker compose logs -f bot
 | пароль адмінки працює на Render, а на ПК — «Неправильний пароль» | у паролі є `$` — у `.env` взяти значення в одинарні лапки, `docker compose up -d api`; див. [DEBUG.md](DEBUG.md), розділ 19 |
 | домен: Verified, але Certificate Error | DNS правильний (перевірити `nslookup`), але Render «застряг» — видалити домен у Render і додати знову; див. [DEBUG.md](DEBUG.md), розділ 22 і [docs/domain.md](docs/domain.md#проблеми-і-як-їх-знайшли) |
 | на телефоні сторінка зсувається вбік | див. [DEBUG.md](DEBUG.md), розділ 23 — виміряти ширину сторінки, знайти елемент, що виходить за екран |
+| на Render зникли фото моделей авто | Render → Logs, слово «Вікіпедія»: після помилки пошук повторюється через 10 хв; див. [DEBUG.md](DEBUG.md), розділ 24 |
+| немає іконки на вкладці браузера | Ctrl+F5; перевірити `curl -I .../favicon.ico` — має бути `image/...`, а не `text/html`; див. [DEBUG.md](DEBUG.md), розділ 25 |
 | сайт на Render відкривається до хвилини | безкоштовний Render «спить» після 15 хвилин без запитів — це нормально |
 | інші помилки на Render (збирання, порт, health check) | таблиця типових помилок — [docs/deploy.md](docs/deploy.md#типові-помилки) |
 | кнопка в боті нічого не робить або «Ця кнопка вже не діє» | повідомлення застаріле — відкрити «📋 Мої авто» ще раз, див. [DEBUG.md](DEBUG.md), розділ 10 |
