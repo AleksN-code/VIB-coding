@@ -578,6 +578,9 @@ h3 {
 }
 
 .table-wrap {
+  /* relative: усе всередині, зокрема приховані підписи для екранних читалок (position: absolute),
+     лишається в межах прокрутки таблиці й не розширює сторінку на телефоні */
+  position: relative;
   overflow-x: auto;
 }
 
@@ -2061,8 +2064,10 @@ textarea {
     justify-self: stretch;
   }
 
+  /* хто увійшов і кнопки — по центру шапки */
   .header-actions {
-    justify-content: start;
+    justify-self: center;
+    justify-content: center;
   }
 
   h1 {
