@@ -332,7 +332,10 @@ class CarOut(BaseModel):
 # ---------- Endpoint-и ----------
 
 
-@app.get("/api/health", summary="Чи працює API і чи доступна база (без входу)")
+# /healthz — та сама перевірка під поширеною назвою (z — щоб не збігтися зі сторінкою сайту).
+# HEAD — для curl -I і сервісів моніторингу, які питають лише заголовки.
+@app.api_route("/api/health", methods=["GET", "HEAD"], summary="Чи працює API і чи доступна база (без входу)")
+@app.api_route("/healthz", methods=["GET", "HEAD"], include_in_schema=False)
 async def health() -> dict:
     await db.check_db()
     return {"status": "ok"}
