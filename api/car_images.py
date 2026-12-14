@@ -1,23 +1,35 @@
 """Картинка моделі авто з Вікіпедії — для вкладки авто в адмінці.
 
 Це загальне фото моделі (не конкретного авто користувача, покоління може не збігатися).
-Пізніше його замінить фото, надіслане в бота.
+Якщо в авто є власне фото (з бота чи сайту), показується воно.
 
 Безкоштовний відкритий API Вікіпедії, без ключа. Передаємо лише марку й модель.
 """
 
 import json
 import logging
+import os
+import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from functools import lru_cache
 
 logger = logging.getLogger("api.car_images")
 
 SEARCH_URL = "https://en.wikipedia.org/w/api.php"
-# Вікіпедія просить автоматичних клієнтів називати себе в User-Agent
-HEADERS = {"User-Agent": "CarFinanceAdmin/0.1 (learning project)"}
+# Правила Вікіпедії для автоматичних клієнтів: назва, версія й контакт (адреса сайту чи email).
+# Без контакту запити з хмарних серверів (Render) Вікіпедія може блокувати, хоча з дому вони проходять.
+SITE_URL = "https://" + (os.getenv("CANONICAL_HOST") or "car-finance.pp.ua").strip()
+HEADERS = {"User-Agent": f"CarFinance/1.0 ({SITE_URL}) python-urllib"}
+
+# Знайдене фото пам'ятаємо до перезапуску; «не вдалося» — лише RETRY_SECONDS, потім пробуємо знову.
+# Раніше невдача (Вікіпедія не відповіла) запам'ятовувалась до перезапуску — і фото зникали надовго.
+RETRY_SECONDS = 600
+_found: dict[tuple[str, str], "CarImage | None"] = {}  # None — Вікіпедія відповіла, але фото немає
+_failed_at: dict[tuple[str, str], float] = {}
+_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -27,9 +39,32 @@ class CarImage:
     page_url: str
 
 
-@lru_cache(maxsize=256)
 def find_car_image(brand: str, model: str) -> CarImage | None:
-    """Шукає статтю про модель і бере її головне зображення. Кешується на час роботи API."""
+    """Головне зображення статті Вікіпедії про модель. Викликається в окремому потоці (asyncio.to_thread)."""
+    key = (brand.strip().lower(), model.strip().lower())
+    with _lock:
+        if key in _found:
+            return _found[key]
+        if time.monotonic() - _failed_at.get(key, -RETRY_SECONDS) < RETRY_SECONDS:
+            return None  # нещодавно не вдалося — не смикаємо Вікіпедію на кожен запит
+
+    try:
+        image = _search(brand, model)
+    except Exception as error:  # Вікіпедія недоступна — просто без картинки, спробуємо пізніше
+        detail = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+        logger.warning("Вікіпедія недоступна для %s %s: %s — повтор через %s хв", brand, model, detail, RETRY_SECONDS // 60)
+        with _lock:
+            _failed_at[key] = time.monotonic()
+        return None
+
+    with _lock:
+        _found[key] = image
+        _failed_at.pop(key, None)
+    return image
+
+
+def _search(brand: str, model: str) -> CarImage | None:
+    """Шукає статтю про модель і бере її головне зображення. Помилки мережі — назовні."""
     params = {
         "action": "query",
         "format": "json",
@@ -41,12 +76,8 @@ def find_car_image(brand: str, model: str) -> CarImage | None:
         "pithumbsize": 640,
     }
     request = urllib.request.Request(f"{SEARCH_URL}?{urllib.parse.urlencode(params)}", headers=HEADERS)
-    try:
-        with urllib.request.urlopen(request, timeout=8) as response:
-            data = json.load(response)
-    except Exception as error:  # Вікіпедія недоступна — просто без картинки
-        logger.warning("Вікіпедія недоступна для %s %s: %s", brand, model, type(error).__name__)
-        return None
+    with urllib.request.urlopen(request, timeout=8) as response:
+        data = json.load(response)
 
     pages = list((data.get("query") or {}).get("pages", {}).values())
     if not pages or "thumbnail" not in pages[0]:
