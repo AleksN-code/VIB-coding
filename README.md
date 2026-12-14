@@ -33,9 +33,10 @@
 - AI-чат з пам'яттю (LangGraph) і безпечними tools — [AI-чат](#ai-чат-з-памяттю-langgraph), [AI_ASSISTANT_NOTES.md](AI_ASSISTANT_NOTES.md);
 - контрольовані дії AI: AI пропонує → користувач підтверджує → backend виконує; чернетки, перевірки, журнал дій — [Дії AI](#дії-ai-пропозиції-з-підтвердженням), [AI_ACTIONS_NOTES.md](AI_ACTIONS_NOTES.md);
 - вхід на сайт через Telegram для кожного користувача й ролі (користувач / адміністратор) — [Вхід на сайт](#вхід-на-сайт-через-telegram);
-- розгортання на Render: сайт, API і бот в інтернеті з HTTPS — [Розгортання на Render](#розгортання-на-render), [docs/deploy.md](docs/deploy.md).
+- розгортання на Render: сайт, API і бот в інтернеті з HTTPS — [Розгортання на Render](#розгортання-на-render), [docs/deploy.md](docs/deploy.md);
+- власний домен: NS і DNS у NIC.UA, сертифікат від Render, одна адреса для всіх — [Власний домен](#власний-домен), [docs/domain.md](docs/domain.md).
 
-**Сайт в інтернеті:** https://car-finance-dccw.onrender.com (безкоштовний Render — після 15 хвилин без запитів перше відкриття чекає до хвилини).
+**Сайт в інтернеті:** https://car-finance.pp.ua (безкоштовний Render — після 15 хвилин без запитів перше відкриття чекає до хвилини).
 
 **Презентація проєкту** — [docs/presentation.md](docs/presentation.md): задача, користувачі, сценарій, блоки, AI, дані, безпека, розгортання, складнощі й плани — коротко на одній сторінці.
 
@@ -106,6 +107,7 @@ Telegram-бот на [aiogram 3](https://docs.aiogram.dev/) для обліку 
 | `docs/architecture.md` | блоки продукту, як працюють `/start`, запис витрати й адмінка |
 | `docs/database.md` | таблиці, поля і зв'язки бази, схема з dbdiagram |
 | `docs/security.md` | секрети проєкту, `.env` і `.env.example`, що робити при витоку |
+| `docs/domain.md` | власний домен: NS, DNS-записи, як перевіряли DNS, HTTPS, проблеми й виправлення, скриншоти |
 | `docs/deploy.md` | розгортання на Render: архітектура, змінні, команда запуску, health, типові помилки, обмеження Free |
 | `docs/ideas.md` | ідеї на майбутнє: що покращити в продукті, з пріоритетом і обсягом |
 | `docs/presentation.md` | презентація проєкту: коротко про продукт, архітектуру, AI, безпеку, складнощі й плани |
@@ -738,13 +740,13 @@ React / бот → POST /api/ai/chat {message, thread_id} → LangGraph: Gemini 
 
 ## Розгортання на Render
 
-Сайт, API і бот працюють в інтернеті як один Web Service: **https://car-finance-dccw.onrender.com**. Повний опис — [docs/deploy.md](docs/deploy.md).
+Сайт, API і бот працюють в інтернеті як один Web Service: **https://car-finance.pp.ua** (технічна адреса Render — `car-finance-dccw.onrender.com`). Повний опис — [docs/deploy.md](docs/deploy.md).
 
 - `Dockerfile.render`: Node збирає React → Python запускає `alembic upgrade head` і `uvicorn api.render_app:app --host 0.0.0.0 --port $PORT`;
 - FastAPI віддає і `/api/...`, і сторінку React — одна адреса, cookie працюють як локально;
 - бот отримує повідомлення через webhook (Telegram сам надсилає їх на сайт), бо безкоштовний Render «засинає»;
 - секрети — у Render → Environment (ті самі назви, що в `.env.example`) плюс `APP_ENV=production`;
-- health check: `/api/health` (перевіряє й Neon);
+- health check: `/api/health` або `/healthz` (перевіряє й Neon; приймає й `HEAD` — `curl -I`);
 - деплой — автоматично після merge у `main`; який commit працює — Render → Events.
 
 Перевірити образ для Render на ПК:
@@ -753,6 +755,19 @@ React / бот → POST /api/ai/chat {message, thread_id} → LangGraph: Gemini 
 docker build -f Dockerfile.render -t car-finance-render .
 docker run --rm -p 127.0.0.1:10000:10000 --env-file .env -e PORT=10000 car-finance-render
 ```
+
+## Власний домен
+
+**https://car-finance.pp.ua** — безкоштовний домен `.pp.ua` у NIC.UA, застосунок як і раніше на Render. Повний опис і скриншоти — [docs/domain.md](docs/domain.md).
+
+```
+домен → NS NIC.UA (ns10–12.uadns.com) → DNS: @ A 216.24.57.1, www CNAME car-finance-dccw.onrender.com. → Render → HTTPS → SaaS
+```
+
+- Render → Settings → Custom Domains: `car-finance.pp.ua` і `www.car-finance.pp.ua` — Verified, Certificate Issued; сертифікат Render продовжує сам;
+- `CANONICAL_HOST=car-finance.pp.ua` у Render → Environment: браузер з `www` і `onrender.com` перекидається на домен — одна адреса, один вхід;
+- бот лишився на `onrender.com` (webhook) — не залежить від домену;
+- перевірити DNS на Windows: `nslookup -type=NS car-finance.pp.ua 8.8.8.8`, `nslookup car-finance.pp.ua 8.8.8.8`.
 
 ## Debug / Troubleshooting
 
@@ -809,6 +824,8 @@ docker compose logs -f bot
 | адмінка раптом показує екран входу | сесія закінчилась (12 годин) або змінено пароль — увійти знову |
 | бот на ПК не стартує: «Бот уже працює на сервері через webhook» | так задумано: бот працює на Render. Повернути на ПК — `python -m app.telegram_webhook off`, див. [docs/deploy.md](docs/deploy.md#бот-на-render) |
 | пароль адмінки працює на Render, а на ПК — «Неправильний пароль» | у паролі є `$` — у `.env` взяти значення в одинарні лапки, `docker compose up -d api`; див. [DEBUG.md](DEBUG.md), розділ 19 |
+| домен: Verified, але Certificate Error | DNS правильний (перевірити `nslookup`), але Render «застряг» — видалити домен у Render і додати знову; див. [DEBUG.md](DEBUG.md), розділ 22 і [docs/domain.md](docs/domain.md#проблеми-і-як-їх-знайшли) |
+| на телефоні сторінка зсувається вбік | див. [DEBUG.md](DEBUG.md), розділ 23 — виміряти ширину сторінки, знайти елемент, що виходить за екран |
 | сайт на Render відкривається до хвилини | безкоштовний Render «спить» після 15 хвилин без запитів — це нормально |
 | інші помилки на Render (збирання, порт, health check) | таблиця типових помилок — [docs/deploy.md](docs/deploy.md#типові-помилки) |
 | кнопка в боті нічого не робить або «Ця кнопка вже не діє» | повідомлення застаріле — відкрити «📋 Мої авто» ще раз, див. [DEBUG.md](DEBUG.md), розділ 10 |

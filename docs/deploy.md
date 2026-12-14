@@ -2,7 +2,7 @@
 
 Сайт, API і Telegram-бот працюють в інтернеті як **один Web Service на Render** (безкоштовний тариф):
 
-**https://car-finance-dccw.onrender.com**
+**https://car-finance.pp.ua** — власний домен ([domain.md](domain.md)); технічна адреса Render — `https://car-finance-dccw.onrender.com` (браузер перекидається з неї на домен).
 
 Локальна розробка — як і раніше, через `docker compose` (README). Цей документ — про версію в інтернеті.
 
@@ -41,7 +41,7 @@ flowchart LR
 | API | `uvicorn api.main:app`, `:8000` | `uvicorn api.render_app:app` на порту `$PORT` |
 | Бот | окремий контейнер, сам питає Telegram (polling) | у тому ж процесі; Telegram надсилає повідомлення на сайт (webhook) |
 | Міграції | окремий сервіс `migrate` | `alembic upgrade head` перед стартом сервера |
-| Адреса | `http://localhost`, лише цей ПК | `https://car-finance-dccw.onrender.com`, для всіх |
+| Адреса | `http://localhost`, лише цей ПК | `https://car-finance.pp.ua` (власний домен) і технічна `https://car-finance-dccw.onrender.com`, для всіх |
 
 Чому бот теж на Render: вхід на сайт підтверджується в боті — якщо бот лише на ПК, при вимкненому ПК на сайт не увійти. Чому webhook, а не polling: безкоштовний Render «засинає» без запитів, і бот, що сам опитує Telegram, зупинився б разом із ним. Запит від Telegram, навпаки, «будить» сервіс.
 
@@ -87,6 +87,7 @@ flowchart LR
 | `ADMIN_TELEGRAM_IDS` | ні | Telegram id адміністраторів через кому |
 | `BOT_USERNAME` | ні | ім'я бота для посилання «Увійти через Telegram» |
 | `APP_ENV` | ні | `production` (вже задано в `Dockerfile.render`; у Render — для наочності) |
+| `CANONICAL_HOST` | ні | `car-finance.pp.ua` — основна адреса: браузер з `www` і `*.onrender.com` перекидається на неї. Не задано — без перенаправлення ([domain.md](domain.md#одна-адреса-canonical_host)) |
 
 Render задає сам: `PORT` (порт, на якому слухати; 10000) і `RENDER_EXTERNAL_URL` (HTTPS-адреса сайту — за нею бот реєструє webhook). `GEMINI_MODEL` і `GEMINI_FALLBACK_MODELS` — необов'язкові, в коді є значення за замовчуванням.
 
@@ -112,7 +113,7 @@ alembic upgrade head && exec uvicorn api.render_app:app --host 0.0.0.0 --port ${
 
 ## Health endpoint
 
-`GET /api/health` → `{"status": "ok"}`. Не лише «сервер живий», а й перевіряє підключення до Neon. Render викликає його після кожного деплою (Health Check Path) — поки не відповість `200`, новий деплой не стане Live, і старий працює далі.
+`GET /api/health` → `{"status": "ok"}` (те саме — `GET /healthz`). Не лише «сервер живий», а й перевіряє підключення до Neon. Приймає й `HEAD` (`curl -I`, сервіси моніторингу). Працює на будь-якій адресі, без перенаправлення на домен. Render викликає його після кожного деплою (Health Check Path) — поки не відповість `200`, новий деплой не стане Live, і старий працює далі.
 
 ## Бот на Render
 
@@ -201,7 +202,7 @@ docker run --rm -p 127.0.0.1:10000:10000 --env-file .env -e PORT=10000 car-finan
 - **Години:** обмежена кількість безкоштовних годин роботи на місяць (на один сервіс, що «спить», вистачає).
 - **Диск не зберігається:** після кожного деплою чи перезапуску файли в контейнері зникають. У нас усе — і фото авто — у Neon, тож це не заважає. Пам'ять AI-чату й незавершені діалоги бота (в оперативній пам'яті) після сну скидаються.
 - **Pre-Deploy Command** недоступна — міграції запускаються в команді старту.
-- Власний домен можна підключити й на безкоштовному тарифі; поки — адреса `*.onrender.com` з HTTPS від Render.
+- Власний домен — і на безкоштовному тарифі, до 2 доменів: у нас `car-finance.pp.ua` і `www` ([domain.md](domain.md)).
 
 ## Безпека
 
