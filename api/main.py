@@ -151,7 +151,7 @@ FIELD_ERRORS = {
 # Адреси, доступні без входу. Усі інші /api/... — тільки з дійсною сесією,
 # тож нові endpoint-и захищені автоматично, навіть якщо про це забути.
 # Webhook Telegram — теж без сесії: його захищає секретний заголовок (перевірка в самому endpoint).
-PUBLIC_PATHS = {"/api/health", "/api/login", "/api/logout", "/api/login/telegram", telegram_webhook.WEBHOOK_PATH}
+PUBLIC_PATHS = {"/api/health", "/api/ping", "/api/login", "/api/logout", "/api/login/telegram", telegram_webhook.WEBHOOK_PATH}
 
 
 @app.middleware("http")
@@ -338,6 +338,14 @@ class CarOut(BaseModel):
 @app.api_route("/healthz", methods=["GET", "HEAD"], include_in_schema=False)
 async def health() -> dict:
     await db.check_db()
+    return {"status": "ok"}
+
+
+# Лише «сервер працює» — без бази. Для Render (Health Check Path) і будильника cron-job.org:
+# вони звертаються постійно, і перевірка бази щоразу не давала б заснути Neon (ліміт годин роботи).
+# Базу сервер і так перевіряє під час старту (lifespan → check_db): без неї деплой не запуститься.
+@app.api_route("/api/ping", methods=["GET", "HEAD"], summary="Чи працює сервер (без бази й без входу)")
+async def ping() -> dict:
     return {"status": "ok"}
 
 
