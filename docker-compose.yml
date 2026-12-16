@@ -112,3 +112,19 @@ services:
     # Перевіряє тільки файли з Git (тобто без .env) і порівнює знахідки з .secrets.baseline.
     command:
       - git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline && echo "detect-secrets - нових секретів не знайдено"
+
+  # Preflight — усі перевірки перед commit/push однією командою (ті самі — у GitHub Actions):
+  #   docker compose run --rm preflight                 — повна перевірка (~3–5 хв)
+  #   docker compose run --rm preflight --skip-docker   — без збирання образу Render (швидше)
+  # Python 3.12, Node 22 і Docker CLI — у контейнері, на Windows їх ставити не треба.
+  preflight:
+    profiles: ["tools"]
+    image: vib-coding-preflight:latest
+    build:
+      context: .
+      dockerfile: scripts/preflight.Dockerfile
+    volumes:
+      - .:/code
+      # Доступ до Docker Desktop — щоб зібрати образ Dockerfile.render, як на Render
+      - /var/run/docker.sock:/var/run/docker.sock
+    working_dir: /code
