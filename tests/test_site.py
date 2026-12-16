@@ -98,6 +98,18 @@ class SiteTest(unittest.TestCase):
                         self.assertEqual(answer.status_code, 200)
                         self.assertEqual(answer.json(), {"status": "ok"})
 
+    def test_ping_works_without_database_and_login(self):
+        # Render (Health Check Path) і будильник смикають її постійно — база не повинна прокидатися
+        with mock.patch("app.db.check_db", new=mock.AsyncMock()) as check_db:
+            for host in (DOMAIN, "car-finance-dccw.onrender.com", "10.0.0.5"):
+                site = TestClient(render_app.app, base_url=f"http://{host}")
+                with self.subTest(host=host):
+                    answer = site.get("/api/ping", follow_redirects=False)
+                    self.assertEqual(answer.status_code, 200)
+                    self.assertEqual(answer.json(), {"status": "ok"})
+                    self.assertEqual(site.head("/api/ping").status_code, 200)
+        check_db.assert_not_called()
+
     def test_other_hosts_redirect_to_domain(self):
         for host in (f"www.{DOMAIN}", "car-finance-dccw.onrender.com"):
             site = TestClient(render_app.app, base_url=f"http://{host}")

@@ -56,7 +56,7 @@ async def static_headers(request: Request, call_next):
 CANONICAL_HOST = (os.getenv("CANONICAL_HOST") or "").strip().lower().removeprefix("https://").removeprefix("http://").strip("/")
 # Ці адреси працюють на будь-якому імені без перенаправлення: Telegram надсилає повідомлення
 # на onrender.com, а перевірка роботи має відповідати сама, а не відсилати деінде
-NO_REDIRECT_PATHS = {telegram_webhook.WEBHOOK_PATH, "/api/health", "/healthz"}
+NO_REDIRECT_PATHS = {telegram_webhook.WEBHOOK_PATH, "/api/health", "/healthz", "/api/ping"}
 
 
 @app.middleware("http")
