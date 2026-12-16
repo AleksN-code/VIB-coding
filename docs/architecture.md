@@ -26,7 +26,7 @@
 
 **Супровід:** AGENTS.md з правилами для AI, автотести, preflight і CI у GitHub Actions — кожна зміна перевіряється до потрапляння в production — [maintenance.md](maintenance.md).
 
-**Що далі:** тести API з тестовою базою, постійна пам'ять AI-чату в базі, порівняння з ринковою ціною AUTO.RIA в AI-аналізі.
+**Що далі:** будильник для Render і резервні копії бази, постійна пам'ять AI-чату в базі, порівняння з ринковою ціною AUTO.RIA в AI-аналізі — [ideas.md](ideas.md).
 
 ## Блоки продукту
 
@@ -234,8 +234,7 @@ erDiagram
 
 **Що відкладено на наступні версії:**
 
-- розмови AI-чату в базі (`PostgresSaver`) — зараз вони лише в оперативній пам'яті й зникають після перезапуску;
-- інші валюти (EUR).
+- розмови AI-чату в базі (`PostgresSaver`) — зараз вони лише в оперативній пам'яті й зникають після перезапуску.
 
 ### API
 
@@ -476,7 +475,7 @@ sequenceDiagram
 
 ## Розгортання на Render
 
-Локально — п'ять контейнерів (`docker-compose.yml`): `migrate`, `bot` (polling), `api`, `frontend` (Vite). В інтернеті — **один** Web Service на Render, зібраний з `Dockerfile.render`:
+Локально — сервіси розробки (`docker-compose.yml`): `migrate`, `bot` (polling — лише коли webhook на Render вимкнено), `api`, `frontend` (Vite) і службові, які запускаються вручну: `secrets-scan`, `preflight`. В інтернеті — **один** Web Service на Render, зібраний з `Dockerfile.render`:
 
 ```mermaid
 flowchart LR
