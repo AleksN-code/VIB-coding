@@ -53,7 +53,8 @@ docker compose down
 - Один Web Service з **`Dockerfile.render`**: Node 22 збирає React у `frontend/dist`, Python 3.12 запускає
   `alembic upgrade head && uvicorn api.render_app:app --host 0.0.0.0 --port ${PORT:-10000} --proxy-headers`.
 - Сервер слухає `0.0.0.0`, порт — зі змінної `PORT`. Не змінюй це.
-- Перевірка роботи: `GET /api/health` і `/healthz` → `200 {"status":"ok"}` (з перевіркою бази).
+- Перевірка роботи: `GET /api/ping` → `200 {"status":"ok"}` **без бази** — це Render Health Check Path і адреса будильника cron-job.org (07:00–22:50, кожні 10 хв). `GET /api/health` і `/healthz` — те саме з перевіркою бази, лише вручну.
+- База Neon має засинати: не додавай частих звернень до бази (моніторинг, health check), і сервер не тримає з'єднань (`NullPool` в `app/db.py`). Деталі — `docs/maintenance.md`, `DEBUG.md` розділ 27.
 - `APP_ENV=production`: cookie `Secure`, без `/docs`, `ADMIN_PASSWORD` ≥ 16 символів, бот через webhook.
 - `CANONICAL_HOST=car-finance.pp.ua`: інші адреси перенаправляються на домен; webhook і health — без перенаправлення.
 - Деплой — автоматично з `main` після зеленого CI. `render.yaml` немає: Render налаштований у панелі.
