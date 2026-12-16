@@ -327,7 +327,7 @@ Browser → React → FastAPI ┘
 
 ### Backend API
 
-Усі адреси, крім `/api/health`, `/api/login`, `/api/login/telegram` і `/api/logout`, працюють лише після входу (інакше — `401`). Користувач отримує лише свої дані (чуже — `404`), адміністратор — усі.
+Усі адреси, крім `/api/ping`, `/api/health`, `/api/login`, `/api/login/telegram` і `/api/logout`, працюють лише після входу (інакше — `401`). Користувач отримує лише свої дані (чуже — `404`), адміністратор — усі.
 
 | Endpoint | Що робить |
 |---|---|
@@ -352,6 +352,7 @@ Browser → React → FastAPI ┘
 | `POST /api/ai/actions/{id}/confirm` · `POST /api/ai/actions/{id}/cancel` | підтвердити (перевірити й виконати) · скасувати дію, запропоновану AI ([Дії AI](#дії-ai-пропозиції-з-підтвердженням)) |
 | `PUT /api/ai/actions/{id}` | форма «Змінити» на картці: `category_id`, `date`, `amount`, `currency`, `description` → нова чернетка замість цієї |
 | `GET /api/ai/actions` | журнал дій AI (`?limit=`), останні спершу |
+| `GET /api/ping` | `{"status": "ok"}` — сервер працює (без бази; для Render і будильника) |
 | `GET /api/health` | `{"status": "ok"}` — API працює і база доступна |
 
 Перевірити в браузері: увійдіть в адмінку, потім відкрийте http://localhost:8000/docs → endpoint → **Try it out** → **Execute** (cookie сесії браузер додасть сам). `Try it out` працює зі справжньою базою.
@@ -752,7 +753,8 @@ React / бот → POST /api/ai/chat {message, thread_id} → LangGraph: Gemini 
 - FastAPI віддає і `/api/...`, і сторінку React — одна адреса, cookie працюють як локально;
 - бот отримує повідомлення через webhook (Telegram сам надсилає їх на сайт), бо безкоштовний Render «засинає»;
 - секрети — у Render → Environment (ті самі назви, що в `.env.example`) плюс `APP_ENV=production`;
-- health check: `/api/health` або `/healthz` (перевіряє й Neon; приймає й `HEAD` — `curl -I`);
+- health check: `/api/ping` — без бази, це Health Check Path у Render і адреса будильника; `/api/health` або `/healthz` — з перевіркою Neon, для ручної перевірки (усі приймають і `HEAD` — `curl -I`);
+- будильник cron-job.org з 07:00 до 22:50 кожні 10 хв звертається до `/api/ping`, тож удень сайт відкривається одразу; уночі сервіс спить, база Neon засинає й без відвідувачів не працює — [docs/maintenance.md](docs/maintenance.md#будильник-сервер-не-спить-база-спить);
 - деплой — автоматично після merge у `main` і зеленого CI (Auto-Deploy: After CI Checks Pass); який commit працює — Render → Events.
 
 Перевірити образ для Render на ПК:
@@ -789,7 +791,7 @@ docker run --rm -p 127.0.0.1:10000:10000 --env-file .env -e PORT=10000 car-finan
   docker compose run --rm preflight                 # повна перевірка
   docker compose run --rm preflight --skip-docker   # швидше, без образу Render
   ```
-- **автотести** — `tests/`, 42 тести `unittest` без бази, мережі й секретів;
+- **автотести** — `tests/`, 45 тестів `unittest` без бази, мережі й секретів;
 - **CI** — `.github/workflows/preflight.yml`: той самий preflight на кожен PR у `main` і після merge; секретів не отримує;
 - **захист `main`** (GitHub → Settings → Rules): лише через PR, злити можна тільки з ✅ `preflight`; force push і видалення заборонені;
 - **Render** деплоїть лише після ✅ CI на `main`.
@@ -854,7 +856,8 @@ docker compose logs -f bot
 | на Render зникли фото моделей авто | Render → Logs, слово «Вікіпедія»: після помилки пошук повторюється через 10 хв; див. [DEBUG.md](DEBUG.md), розділ 24 |
 | `PREFLIGHT FAILED` або ❌ у Pull Request | відкрити лог невдалого кроку, виправити мінімально, preflight, push — CI запуститься сам; див. [docs/maintenance.md](docs/maintenance.md#якщо-ci-failed) і [DEBUG.md](DEBUG.md), розділ 26 |
 | немає іконки на вкладці браузера | Ctrl+F5; перевірити `curl -I .../favicon.ico` — має бути `image/...`, а не `text/html`; див. [DEBUG.md](DEBUG.md), розділ 25 |
-| сайт на Render відкривається до хвилини | безкоштовний Render «спить» після 15 хвилин без запитів — це нормально |
+| сайт на Render відкривається до хвилини | уночі (з 23:00 до 07:00) безкоштовний Render «спить» — це нормально. Удень — перевірити, що будильник на cron-job.org увімкнений і його запити успішні ([docs/maintenance.md](docs/maintenance.md#будильник-сервер-не-спить-база-спить)) |
+| Neon → Branches завжди **Active**, хоча ніхто не працює | щось часто звертається до бази: Health Check Path і будильник мають бути `/api/ping`, а не `/api/health`; локальний `api` на ПК теж тримає базу. Див. [DEBUG.md](DEBUG.md), розділ 27 |
 | інші помилки на Render (збирання, порт, health check) | таблиця типових помилок — [docs/deploy.md](docs/deploy.md#типові-помилки) |
 | кнопка в боті нічого не робить або «Ця кнопка вже не діє» | повідомлення застаріле — відкрити «📋 Мої авто» ще раз, див. [DEBUG.md](DEBUG.md), розділ 10 |
 
