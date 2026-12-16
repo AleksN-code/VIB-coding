@@ -76,7 +76,16 @@ Windows-версія `nslookup` не вміє записи CAA — їх пере
 curl "https://dns.google/resolve?name=car-finance.pp.ua&type=CAA"
 ```
 
-На macOS / Linux те саме — `dig +short car-finance.pp.ua A` тощо.
+На macOS / Linux (або в WSL) те саме — через `dig`:
+
+```sh
+dig NS car-finance.pp.ua +short                          # ns10, ns11, ns12.uadns.com
+dig car-finance.pp.ua A +short                           # 216.24.57.1
+dig @ns10.uadns.com car-finance.pp.ua A +short           # напряму на сервері NIC.UA, без кешу
+dig @ns10.uadns.com www.car-finance.pp.ua CNAME +short   # car-finance-dccw.onrender.com.
+```
+
+Якщо сервер NIC.UA (`@ns10.uadns.com`) відповідає правильно, а публічні DNS ще ні — зона налаштована, треба лише зачекати (DNS propagation). Якщо `dig NS` показує `parked1/parked2.uadns.com` — у домену не вибрано **Сервери імен NIC.UA** (крок 2 вище), і замість сайту відкриватиметься паркова сторінка NIC.UA.
 
 ## HTTPS
 

@@ -183,6 +183,9 @@ AI-аналіз і AI-чат викликають Gemini **тільки з backe
 | detect-secrets (`docker compose run --rm secrets-scan`) | перед комітом шукає токени й паролі у файлах Git, включно з нашим плагіном для Telegram-токенів |
 | логи без секретів | бот і API не пишуть у лог `BOT_TOKEN`, `DATABASE_URL` і пароль адмінки (перевірено пошуком пароля в логах API — 0 збігів); користувачі — лише за `user_id` |
 | ручна перевірка | `git status` перед комітом: `.env` не повинен бути в списку |
+| preflight і CI | `docker compose run --rm preflight` на ПК і той самий скрипт у GitHub Actions на кожен PR: `.env` не в Git, значення з `.env` не скопійовані у файли (лише на ПК), detect-secrets — [maintenance.md](maintenance.md) |
+| CI без секретів | GitHub Actions не отримує жодного секрету й має право лише читати код; production-секрети — лише в Render → Environment |
+| захист `main` | лише через Pull Request із ✅ CI, без force push; AI-агенти комітять лише за командою власника (AGENTS.md) |
 
 ## AI-чат: tools лише читають
 
@@ -319,6 +322,7 @@ AI-чат (`app/chat.py`, `app/chat_tools.py`) дає моделі доступ 
 ```powershell
 git status                               # .env і node_modules не повинні бути в списку
 docker compose run --rm secrets-scan     # має бути: нових секретів не знайдено
+docker compose run --rm preflight        # усі перевірки разом, має бути: PREFLIGHT PASSED
 ```
 
 У Git не повинні потрапити: `.env`, `DATABASE_URL`, `BOT_TOKEN`, `ADMIN_PASSWORD`, `GEMINI_API_KEY`, паролі, API-ключі, `node_modules/`.

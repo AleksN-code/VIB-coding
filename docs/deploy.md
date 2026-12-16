@@ -131,12 +131,18 @@ docker compose run --rm bot python -m app.telegram_webhook off      # повер
 ## Як оновлювати
 
 ```
-нова гілка → зміни → перевірка локально → git status, git diff, git diff --check → commit → push → PR → merge у main → Render збирає й деплоїть сам
+нова гілка → зміни → git diff → preflight → commit → push → PR → CI ✅ → merge у main → CI на main ✅ → Render збирає й деплоїть сам
 ```
+
+- **Preflight** на ПК: `docker compose run --rm preflight`; той самий скрипт — у **GitHub Actions** на кожен PR.
+- **Auto-Deploy: After CI Checks Pass** (Render → Settings → Deploy): Render деплоїть `main` лише після зеленого CI; ❌ — деплою немає.
+- `main` захищений: лише через PR із ✅ `preflight`.
+
+Повний процес, чеклісти до й після merge, revert і rollback — [maintenance.md](maintenance.md).
 
 Render бачить лише закомічене й відправлене в GitHub. Який commit працює — у Render → **Events** (`Deploy live for <hash>`); звірити з `git log --oneline -1` на `main`.
 
-Якщо новий деплой зламав сайт: Render → **Events** → попередній успішний деплой → **Rollback**.
+Якщо новий деплой зламав сайт: Render → **Events** → попередній успішний деплой → **Rollback** — і обов'язково `git revert` у `main`, інакше наступний деплой поверне поганий код ([maintenance.md](maintenance.md#якщо-production-зламався)).
 
 Робочий цикл, коли щось не так:
 
@@ -194,6 +200,7 @@ docker run --rm -p 127.0.0.1:10000:10000 --env-file .env -e PORT=10000 car-finan
 | Бот на ПК не стартує: «Бот уже працює на сервері через webhook» | так і задумано — бот живе на Render | нічого; або `telegram_webhook off`, щоб тимчасово повернути на ПК |
 | Після деплою сайт виглядає по-старому | браузер тримає стару сторінку | Ctrl+Shift+R; `index.html` віддається з `no-cache`, тож зазвичай не потрібно |
 | `429 Забагато спроб входу` | ліміт спроб (10 з адреси, 120 загалом за хвилину) | зачекати хвилину |
+| Після merge Render не деплоїть | Auto-Deploy «After CI Checks Pass»: CI на `main` ще йде або червоний | GitHub → Actions: дочекатися ✅ або виправити ❌ через новий PR |
 | Фото моделей авто є на ПК, а на Render — ні | Вікіпедія відхиляє запит із сервера (у Logs: «Вікіпедія недоступна … — повтор через 10 хв») | почекати 10 хв і оновити сторінку; запит має `User-Agent` з адресою сайту — див. [DEBUG.md](../DEBUG.md), розділ 24 |
 
 ## Обмеження безкоштовного Render

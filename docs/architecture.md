@@ -24,7 +24,9 @@
 - контрольовані дії AI: чат пропонує додати, змінити чи видалити витрату, людина підтверджує кнопкою на картці, backend виконує; усі дії — у журналі `ai_actions`;
 - в інтернеті: сайт, API і бот — один Web Service на Render з HTTPS за власним доменом https://car-finance.pp.ua, бот через webhook — [deploy.md](deploy.md), [domain.md](domain.md).
 
-**Що далі:** автотести й CI на GitHub, постійна пам'ять AI-чату в базі, порівняння з ринковою ціною AUTO.RIA в AI-аналізі.
+**Супровід:** AGENTS.md з правилами для AI, автотести, preflight і CI у GitHub Actions — кожна зміна перевіряється до потрапляння в production — [maintenance.md](maintenance.md).
+
+**Що далі:** тести API з тестовою базою, постійна пам'ять AI-чату в базі, порівняння з ринковою ціною AUTO.RIA в AI-аналізі.
 
 ## Блоки продукту
 
@@ -110,6 +112,8 @@ Backend — це логіка: що робити із запитом корис�
 | `api/render_app.py` | сайт на Render: API з `api/main.py` + зібраний React (`frontend/dist`), заголовки безпеки, кеш |
 | `app/telegram_webhook.py` | бот на Render: webhook із секретним заголовком, обробка у фоні; команди `status` / `off` |
 | `Dockerfile.render` | образ для Render: Node збирає React → Python запускає міграції й uvicorn на `$PORT` |
+| `tests/` | автотести `unittest`: правила, сесії, валюти, дії AI, фото, Вікіпедія, сайт — без бази, мережі й секретів |
+| `scripts/preflight.py` | 8 перевірок перед commit/push; той самий скрипт — у CI (`.github/workflows/preflight.yml`) |
 | `migrations/versions/` | міграції Alembic: `0001` — початкова схема, `0002` — доходи, валюта, дата, курс, `0003` — індекс для операцій авто сторінками, `0004` — таблиця `ai_analyses`, `0005` — пробіг і фото авто, `0006`–`0007` — таблиця `ai_actions` (дії AI), `0008` — таблиця `login_requests` (вхід через Telegram) |
 
 Бот:
@@ -476,7 +480,8 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    GH[GitHub main] -->|merge → автодеплой| R[Render]
+    PR[Pull Request] -->|CI: preflight ✅| GH[GitHub main]
+    GH -->|CI на main ✅ → автодеплой| R[Render]
     R --> C["Контейнер: alembic upgrade head → uvicorn api.render_app:app :PORT"]
     B[Браузер] -->|HTTPS| C
     T[Telegram] -->|HTTPS webhook| C
@@ -490,6 +495,8 @@ flowchart LR
 - режим `APP_ENV=production`: cookie `Secure`, без `/docs`, адреса відвідувача із заголовків проксі, пароль адмінки 16+.
 
 Повний опис: змінні, команда запуску, health check, типові помилки й обмеження безкоштовного тарифу — [deploy.md](deploy.md).
+
+Шлях зміни до production: гілка → preflight на ПК (`scripts/preflight.py`) → Pull Request → той самий preflight у GitHub Actions → merge (лише з ✅, `main` захищений) → CI на `main` → Render деплоїть (Auto-Deploy: After CI Checks Pass) — [maintenance.md](maintenance.md).
 
 ## AI-аналіз: LLM як функція продукту
 

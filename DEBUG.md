@@ -626,3 +626,27 @@ DNS був правильний, а Render на запити до домену �
 Перевірка: `/favicon.ico` → `image/vnd.microsoft.icon`, `/favicon.svg` → `image/svg+xml`, `/apple-touch-icon.png` → `image/png`.
 
 **Висновок:** якщо іконки не видно після оновлення — браузер тримає стару в пам'яті: Ctrl+F5 або нова вкладка.
+
+## 26. CI червоний: сканер секретів не знаходить плагін
+
+**Коли:** перший запуск GitHub Actions на Pull Request — preflight на ПК зелений, а в CI:
+
+```
+  ПОМИЛКА    Сканер секретів (detect-secrets)
+PREFLIGHT FAILED — код поки не пушимо. Виправте: Сканер секретів (detect-secrets)
+Error: Process completed with exit code 1.
+```
+
+**Як знайшли:** відтворили умови GitHub — чистий клон репозиторію в контейнері, де **немає** папки `/code`:
+
+```
+FileNotFoundError: [Errno 2] No such file or directory: '/code/tools/detect_secrets_telegram.py'
+```
+
+**Причина:** у `.secrets.baseline` шлях до нашого плагіна (токени Telegram) був записаний абсолютним — `file:///code/tools/detect_secrets_telegram.py`. Baseline колись створили в Docker-контейнері, де проєкт лежить у `/code`. На ПК сканер завжди працює в такому контейнері — тому помилки не було видно. На GitHub проєкт лежить в іншій папці.
+
+Перша імітація CI на ПК цього теж не впіймала: вона йшла в контейнері, де `/code` є. Умови «як на GitHub» — це ще й інші шляхи.
+
+**Виправлення:** відносний шлях — `file://tools/detect_secrets_telegram.py` (один рядок у `.secrets.baseline`). Перевірено в обох умовах: у контейнері на ПК і в клоні без `/code`. Після push CI сам запустився ще раз — ✅.
+
+**Висновок:** у файлах налаштувань, які читає і ПК, і CI, — лише шляхи відносно кореня проєкту. Червоний CI — нормально: лог → причина → мінімальний fix → push ([docs/maintenance.md](docs/maintenance.md#якщо-ci-failed)).
