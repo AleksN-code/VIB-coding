@@ -1,0 +1,52 @@
+# CI: на кожен Pull Request у main (і після злиття в main) GitHub у чистому середовищі
+# запускає той самий preflight, що й на ПК: scripts/preflight.py.
+# Результат — зелена ✅ або червона ❌ позначка в PR. Червоний — не зливаємо (docs/maintenance.md).
+#
+# Секрети (DATABASE_URL, BOT_TOKEN, ...) сюди НЕ передаються: перевіркам вони не потрібні,
+# production-секрети живуть лише в Render → Environment.
+
+name: Preflight
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# Лише читати код — більше нічого CI не потрібно
+permissions:
+  contents: read
+
+# Новий push у ту саму гілку скасовує попередню, вже непотрібну перевірку
+concurrency:
+  group: preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Назва job — «preflight»: її обираємо в правилі захисту main (Require status checks)
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Ті самі версії, що в Dockerfile.render: Python 3.12, Node 22
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          # package.json — у frontend/, а не в корені: кеш npm тут не налаштовуємо
+          package-manager-cache: false
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt detect-secrets==1.5.0
+
+      - name: Run preflight
+        run: python scripts/preflight.py

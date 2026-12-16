@@ -101,7 +101,11 @@ Telegram-бот на [aiogram 3](https://docs.aiogram.dev/) для обліку 
 | `.gitignore` | файли, які не повинні потрапити в Git |
 | `Dockerfile` | правила створення Docker image для роботи на ПК (бот, API, міграції) |
 | `Dockerfile.render` | образ для Render: Node збирає React, Python запускає міграції й сервер на `$PORT` |
-| `docker-compose.yml` | сервіси `migrate`, `bot`, `api`, `frontend` у режимі розробки і `secrets-scan` |
+| `docker-compose.yml` | сервіси `migrate`, `bot`, `api`, `frontend` у режимі розробки, `secrets-scan` і `preflight` |
+| `AGENTS.md`, `CLAUDE.md` | правила проєкту для AI-агентів; `CLAUDE.md` лише підключає `AGENTS.md` |
+| `tests/` | автотести (`unittest`) без бази, мережі й секретів |
+| `scripts/preflight.py` | перевірки перед commit/push однією командою; `preflight.Dockerfile` — Python, Node і Docker CLI для нього на ПК |
+| `.github/workflows/preflight.yml` | CI: GitHub Actions запускає preflight на кожен PR у `main` |
 | `.dockerignore` | файли, які не передаються в Docker під час збирання образу (зокрема `.env`) |
 | `DEBUG.md` | опис помилок, які траплялися в проєкті, і як їх виправити |
 | `docs/architecture.md` | блоки продукту, як працюють `/start`, запис витрати й адмінка |
@@ -109,6 +113,7 @@ Telegram-бот на [aiogram 3](https://docs.aiogram.dev/) для обліку 
 | `docs/security.md` | секрети проєкту, `.env` і `.env.example`, що робити при витоку |
 | `docs/domain.md` | власний домен: NS, DNS-записи, як перевіряли DNS, HTTPS, проблеми й виправлення, скриншоти |
 | `docs/deploy.md` | розгортання на Render: архітектура, змінні, команда запуску, health, типові помилки, обмеження Free |
+| `docs/maintenance.md` | супровід: безпечний процес змін, preflight, CI, захист `main`, чеклісти, revert і rollback |
 | `docs/ideas.md` | ідеї на майбутнє: що покращити в продукті, з пріоритетом і обсягом |
 | `docs/presentation.md` | презентація проєкту: коротко про продукт, архітектуру, AI, безпеку, складнощі й плани |
 
@@ -747,7 +752,7 @@ React / бот → POST /api/ai/chat {message, thread_id} → LangGraph: Gemini 
 - бот отримує повідомлення через webhook (Telegram сам надсилає їх на сайт), бо безкоштовний Render «засинає»;
 - секрети — у Render → Environment (ті самі назви, що в `.env.example`) плюс `APP_ENV=production`;
 - health check: `/api/health` або `/healthz` (перевіряє й Neon; приймає й `HEAD` — `curl -I`);
-- деплой — автоматично після merge у `main`; який commit працює — Render → Events.
+- деплой — автоматично після merge у `main` і зеленого CI (Auto-Deploy: After CI Checks Pass); який commit працює — Render → Events.
 
 Перевірити образ для Render на ПК:
 
@@ -768,6 +773,25 @@ docker run --rm -p 127.0.0.1:10000:10000 --env-file .env -e PORT=10000 car-finan
 - `CANONICAL_HOST=car-finance.pp.ua` у Render → Environment: браузер з `www` і `onrender.com` перекидається на домен — одна адреса, один вхід;
 - бот лишився на `onrender.com` (webhook) — не залежить від домену;
 - перевірити DNS на Windows: `nslookup -type=NS car-finance.pp.ua 8.8.8.8`, `nslookup car-finance.pp.ua 8.8.8.8`.
+
+## Супровід: AGENTS.md, preflight і CI
+
+Після запуску кожна зміна проходить автоматичні перевірки, перш ніж потрапить у production. Повний опис, чеклісти до й після merge, revert і rollback — [docs/maintenance.md](docs/maintenance.md).
+
+```
+гілка → зміни → git diff → preflight → commit → push → PR → CI (GitHub Actions) ✅ → merge → Render деплоїть → smoke test
+```
+
+- [AGENTS.md](AGENTS.md) — правила проєкту для AI-агентів (структура, запуск, production, секрети, Git, перевірки); `CLAUDE.md` підключає його для Claude Code;
+- **preflight** — 8 перевірок однією командою: файли для production, `.env` не в Git, значення з `.env` не у файлах, detect-secrets, компіляція Python, автотести, збірка React, образ `Dockerfile.render`:
+  ```powershell
+  docker compose run --rm preflight                 # повна перевірка
+  docker compose run --rm preflight --skip-docker   # швидше, без образу Render
+  ```
+- **автотести** — `tests/`, 42 тести `unittest` без бази, мережі й секретів;
+- **CI** — `.github/workflows/preflight.yml`: той самий preflight на кожен PR у `main` і після merge; секретів не отримує;
+- **захист `main`** (GitHub → Settings → Rules): лише через PR, злити можна тільки з ✅ `preflight`; force push і видалення заборонені;
+- **Render** деплоїть лише після ✅ CI на `main`.
 
 ## Debug / Troubleshooting
 
@@ -827,6 +851,7 @@ docker compose logs -f bot
 | домен: Verified, але Certificate Error | DNS правильний (перевірити `nslookup`), але Render «застряг» — видалити домен у Render і додати знову; див. [DEBUG.md](DEBUG.md), розділ 22 і [docs/domain.md](docs/domain.md#проблеми-і-як-їх-знайшли) |
 | на телефоні сторінка зсувається вбік | див. [DEBUG.md](DEBUG.md), розділ 23 — виміряти ширину сторінки, знайти елемент, що виходить за екран |
 | на Render зникли фото моделей авто | Render → Logs, слово «Вікіпедія»: після помилки пошук повторюється через 10 хв; див. [DEBUG.md](DEBUG.md), розділ 24 |
+| `PREFLIGHT FAILED` або ❌ у Pull Request | відкрити лог невдалого кроку, виправити мінімально, preflight, push — CI запуститься сам; див. [docs/maintenance.md](docs/maintenance.md#якщо-ci-failed) і [DEBUG.md](DEBUG.md), розділ 26 |
 | немає іконки на вкладці браузера | Ctrl+F5; перевірити `curl -I .../favicon.ico` — має бути `image/...`, а не `text/html`; див. [DEBUG.md](DEBUG.md), розділ 25 |
 | сайт на Render відкривається до хвилини | безкоштовний Render «спить» після 15 хвилин без запитів — це нормально |
 | інші помилки на Render (збирання, порт, health check) | таблиця типових помилок — [docs/deploy.md](docs/deploy.md#типові-помилки) |
