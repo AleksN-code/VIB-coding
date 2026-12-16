@@ -8,6 +8,7 @@ import logging
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +32,11 @@ def setup_engine(database_url: str) -> None:
         sqlalchemy_url(database_url),
         # Neon pooler (PgBouncer) не підтримує кешування підготовлених запитів psycopg
         connect_args={"prepare_threshold": None},
-        # Neon «засинає» без навантаження — перевіряємо з'єднання перед використанням
-        pool_pre_ping=True,
+        # Без власного «запасу» з'єднань: кожне закривається одразу після запиту.
+        # Сервер на Render більше не засинає (будильник, docs/maintenance.md) — відкриті про запас
+        # з'єднання могли б не давати заснути базі Neon і витрачати безкоштовний ліміт годин.
+        # Пул з'єднань і так є на боці Neon (адреса з -pooler, PgBouncer).
+        poolclass=NullPool,
     )
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
